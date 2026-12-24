@@ -4,7 +4,6 @@ Every connection is in autocommit mode (``isolation_level=None``), so a transact
 where the code says ``BEGIN``, and returns ``sqlite3.Row`` rows.
 """
 
-import queue
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -66,12 +65,13 @@ class ReadPool:
 
     def __init__(self, path: Path, size: int = READ_POOL_SIZE, timeout_s: float = 5.0) -> None:
         self._timeout_s = timeout_s
-        self._lock = threading.Lock()
+        # Guards both fields below; notified when a connection comes back and on close.
+        self._changed = threading.Condition()
         self._closed = False
-        self._idle: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue()
+        self._idle: list[sqlite3.Connection] = []
         try:
             for _ in range(size):
-                self._idle.put(open_read_only(path))
+                self._idle.append(open_read_only(path))
         except BaseException:
             self.close()
             raise
@@ -79,12 +79,12 @@ class ReadPool:
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
         """Lend a connection. Raises ``TimeoutError`` if none comes free in time."""
-        if self._closed:
-            raise RuntimeError("the read pool is closed")
-        try:
-            conn = self._idle.get(timeout=self._timeout_s)
-        except queue.Empty:
-            raise TimeoutError("no read connection came free") from None
+        with self._changed:
+            if not self._changed.wait_for(lambda: self._closed or self._idle, self._timeout_s):
+                raise TimeoutError("no read connection came free")
+            if self._closed:
+                raise RuntimeError("the read pool is closed")
+            conn = self._idle.pop()
         try:
             yield conn
         finally:
@@ -92,17 +92,19 @@ class ReadPool:
 
     def close(self) -> None:
         """Close the idle connections now and each lent one when it comes back."""
-        with self._lock:
+        with self._changed:
             self._closed = True
-            while not self._idle.empty():
-                self._idle.get_nowait().close()
+            while self._idle:
+                self._idle.pop().close()
+            self._changed.notify_all()
 
     def _give_back(self, conn: sqlite3.Connection) -> None:
         # An open transaction would pin an old snapshot and stop the WAL from being reset.
         if conn.in_transaction:
             conn.rollback()
-        with self._lock:
+        with self._changed:
             if self._closed:
                 conn.close()
             else:
-                self._idle.put(conn)
+                self._idle.append(conn)
+                self._changed.notify()

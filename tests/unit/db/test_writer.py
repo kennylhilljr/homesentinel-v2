@@ -234,6 +234,9 @@ def test_an_op_that_ends_the_transaction_itself_is_an_error(
 def test_a_failing_publish_callback_does_not_fail_the_write(
     path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    # The exception message may hold a secret, so no level may log it.
+    caplog.set_level(logging.DEBUG)
+
     def publish(events: Sequence[CommittedEvent]) -> None:
         raise ValueError("subscriber broke")
 
@@ -404,6 +407,84 @@ def test_committed_writes_survive_a_stop_during_a_batch(
     assert writer.drain(5) is False
     assert _items(path) == [0, 1, 2, -1]
     assert [event.payload["n"] for event in published] == [0, 1, 2]
+
+
+def test_a_slow_starting_caller_does_not_stop_the_writer(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = Writer(path)
+    opened = writer._opened.result
+
+    def delayed() -> None:
+        opened()
+        time.sleep(0.3)  # far longer than the idle poll of the worker
+
+    monkeypatch.setattr(writer._opened, "result", delayed)
+    writer.start()
+    assert writer.submit(_insert(1)).result(2) == 1
+    assert writer.drain(5)
+
+
+@pytest.mark.at("AT-PLAT-41")
+def test_a_submit_that_waits_for_room_is_refused_when_the_writer_drains(path: Path) -> None:
+    writer = Writer(path, queue_size=1)
+    writer.start()
+    gate = Gate()
+    writer.submit(gate)
+    assert gate.entered.wait(5)
+    queued = writer.submit(_insert(1))
+    outcome: Future[Future[int]] = Future()
+
+    def submit() -> None:
+        try:
+            outcome.set_result(writer.submit(_insert(2)))
+        except BaseException as error:
+            outcome.set_exception(error)
+
+    producer = threading.Thread(target=submit)
+    producer.start()
+    time.sleep(0.05)
+    assert not outcome.done()
+
+    assert not writer.drain(0.1)
+    # Both are settled while the running op still holds the writer.
+    with pytest.raises(WriterStopped):
+        outcome.result(1)
+    with pytest.raises(WriterStopped):
+        queued.result(0)
+    assert writer.queue_depth == 0
+    gate.release.set()
+    producer.join(5)
+    writer.drain(5)
+    assert _items(path) == [-1]
+
+
+async def test_the_submit_timeout_does_not_depend_on_the_default_executor(path: Path) -> None:
+    busy = threading.Event()
+    executor = ThreadPoolExecutor(1)
+    asyncio.get_running_loop().set_default_executor(executor)
+    writer = Writer(path, queue_size=1, submit_timeout_s=0.3)
+    writer.start()
+    gate = Gate()
+    writer.submit(gate)
+    assert gate.entered.wait(5)
+    writer.submit(_insert(1))
+    blocker = executor.submit(busy.wait, 2)
+
+    started = time.monotonic()
+    results = await asyncio.gather(
+        *(writer.write(_insert(n)) for n in range(2, 6)), return_exceptions=True
+    )
+    elapsed = time.monotonic() - started
+    busy.set()
+    blocker.result(5)
+
+    assert [type(result) for result in results] == [WriterBusy] * 4
+    assert 0.3 <= elapsed < 1
+    gate.release.set()
+    assert writer.drain(5)
+    # A request that timed out is never applied later.
+    assert _items(path) == [-1, 1]
 
 
 def test_a_writer_that_cannot_open_the_database_fails_to_start(tmp_path: Path) -> None:

@@ -27,6 +27,8 @@ SLOW_WRITE_S = 0.25
 DRAIN_TIMEOUT_S = 4.0
 # How often an idle writer looks whether it has been told to stop.
 _IDLE_POLL_S = 0.05
+# How often an async submit looks for room in a full queue.
+_FULL_POLL_S = 0.01
 
 _log = logging.getLogger(__name__)
 
@@ -105,9 +107,11 @@ class Writer:
         self._publish = publish
         self._redact = redact
         self._queue: queue.Queue[_Job] = queue.Queue(maxsize=queue_size)
-        self._lock = threading.Lock()
-        self._accepting = False
-        self._putting = 0
+        # Guards admission: a job is queued only while holding it, so that nothing can be
+        # queued after a stop. Notified when the queue gains room and on a stop.
+        self._admission = threading.Condition()
+        self._running = False
+        self._stopping = False
         self._abort = False
         # A daemon, so that an op that never returns cannot keep the process from exiting.
         self._thread = threading.Thread(target=self._run, name="db-writer", daemon=True)
@@ -122,8 +126,6 @@ class Writer:
         """Open the connection on the writer thread. Raises if it cannot be opened."""
         self._thread.start()
         self._opened.result()
-        with self._lock:
-            self._accepting = True
 
     def submit[T](self, op: WriteOp[T], *, name: str | None = None) -> Future[T]:
         """Queue an op and return the future of its value.
@@ -132,7 +134,12 @@ class Writer:
         ``name`` identifies the op in the log; it defaults to the function's name.
         """
         job = self._job(op, name)
-        self._put(job, block=True)
+        deadline = time.monotonic() + self.submit_timeout_s
+        with self._admission:
+            while not self._try_put(job):
+                self._admission.wait(max(deadline - time.monotonic(), 0))
+                if time.monotonic() >= deadline:
+                    raise WriterBusy("the database writer queue is full")
         return job.future
 
     async def write[T](self, op: WriteOp[T], *, name: str | None = None) -> T:
@@ -141,12 +148,12 @@ class Writer:
         Cancelling the wait drops an op that has not started. A running op still completes.
         """
         job = self._job(op, name)
-        if not self._put(job, block=False):
-            try:
-                await asyncio.to_thread(self._put, job, block=True)
-            except asyncio.CancelledError:
-                job.future.cancel()
-                raise
+        deadline = time.monotonic() + self.submit_timeout_s
+        # Waits on the loop, not in an executor, whose own queue would not count to the deadline.
+        while not self._try_put(job):
+            await asyncio.sleep(min(_FULL_POLL_S, max(deadline - time.monotonic(), 0)))
+            if time.monotonic() >= deadline:
+                raise WriterBusy("the database writer queue is full")
         value: T = await asyncio.wrap_future(job.future)
         return value
 
@@ -157,8 +164,9 @@ class Writer:
         to finish. Returns whether every accepted op ran and the connection closed in time.
         This blocks, so code on an event loop calls it from a worker thread.
         """
-        with self._lock:
-            self._accepting = False
+        with self._admission:
+            self._stopping = True
+            self._admission.notify_all()
         if self._thread.ident is None:
             return True
         self._thread.join(timeout_s)
@@ -175,21 +183,15 @@ class Writer:
     def _job(self, op: WriteOp[Any], name: str | None) -> _Job:
         return _Job(op, name or getattr(op, "__qualname__", type(op).__name__), Future())
 
-    def _put(self, job: _Job, *, block: bool) -> bool:
-        """Queue the job. Returns False if the queue is full and ``block`` is False."""
-        with self._lock:
-            if not self._accepting:
+    def _try_put(self, job: _Job) -> bool:
+        """Queue the job if there is room. Raises ``WriterStopped`` outside start to drain."""
+        with self._admission:
+            if not self._running or self._stopping:
                 raise WriterStopped("the database writer is not running")
-            self._putting += 1
-        try:
-            self._queue.put(job, block=block, timeout=self.submit_timeout_s)
-        except queue.Full:
-            if not block:
+            try:
+                self._queue.put_nowait(job)
+            except queue.Full:
                 return False
-            raise WriterBusy("the database writer queue is full") from None
-        finally:
-            with self._lock:
-                self._putting -= 1
         return True
 
     def _run(self) -> None:
@@ -198,17 +200,22 @@ class Writer:
         except BaseException as error:
             self._opened.set_exception(error)
             return
+        # Admission opens before start() returns, however late its caller resumes.
+        with self._admission:
+            self._running = True
         self._opened.set_result(None)
         try:
             while True:
                 try:
                     job = self._queue.get(timeout=_IDLE_POLL_S)
                 except queue.Empty:
-                    # A submit that was accepted before the stop may still be putting its job.
-                    with self._lock:
-                        if not self._accepting and not self._putting and self._queue.empty():
+                    # Nothing is queued once a stop is requested, so empty stays empty.
+                    with self._admission:
+                        if self._stopping and self._queue.empty():
                             break
                     continue
+                with self._admission:
+                    self._admission.notify_all()
                 if self._abort:
                     self._refuse(job)
                 else:
@@ -238,8 +245,8 @@ class Writer:
                 self._publish(events)
             except Exception as error:
                 # The write is committed, so the caller must not see a failure.
+                # No traceback at any level: the exception message may hold a secret.
                 _log.error("publish_failed name=%s error=%s", job.name, type(error).__name__)
-                _log.debug("publish_failed traceback", exc_info=True)
         job.future.set_result(value)
 
     def _transact(

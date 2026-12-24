@@ -1,6 +1,10 @@
 """PRAGMAs, the read-only connection and the read pool (spec 3.3)."""
 
 import sqlite3
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -97,3 +101,44 @@ def test_closing_the_pool_closes_idle_and_borrowed_connections(path: Path) -> No
         borrowed.execute("SELECT 1")
     with pytest.raises(RuntimeError, match="closed"), pool.connection():
         pass
+
+
+def test_closing_the_pool_wakes_a_waiting_borrower(path: Path) -> None:
+    pool = ReadPool(path, size=1)
+
+    def borrow() -> None:
+        with pool.connection():
+            pass
+
+    with ThreadPoolExecutor(1) as threads, pool.connection():
+        waiting = threads.submit(borrow)
+        time.sleep(0.05)
+        pool.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            waiting.result(1)
+
+
+def test_closing_the_pool_while_others_borrow_from_it(path: Path) -> None:
+    def borrow(pool: ReadPool, start: threading.Barrier) -> None:
+        start.wait(5)
+        try:
+            while True:
+                with pool.connection() as conn:
+                    conn.execute("SELECT 1").fetchone()
+        except RuntimeError as error:
+            assert "closed" in str(error)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # switch threads often, to reach the narrow windows
+    try:
+        with ThreadPoolExecutor(8) as threads:
+            for _ in range(50):
+                pool = ReadPool(path, size=2)
+                start = threading.Barrier(9)
+                borrowers = [threads.submit(borrow, pool, start) for _ in range(8)]
+                start.wait(5)
+                pool.close()
+                for borrower in borrowers:
+                    borrower.result(10)
+    finally:
+        sys.setswitchinterval(interval)
