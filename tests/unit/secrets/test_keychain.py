@@ -3,10 +3,12 @@
 No test here starts the real program.
 """
 
+import importlib.util
 import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -25,6 +27,7 @@ from homesentinel.secrets.store import (
 SERVICE = "homesentinel-v2-test"
 NAME = "router/password"
 SECURITY = "/usr/bin/security"
+LOGIN = "/Users/owner/Library/Keychains/login.keychain-db"
 
 VALUES = [
     "plain",
@@ -50,8 +53,8 @@ class FakeSecurity:
     """Acts like `security` as observed on macOS, and records every call."""
 
     def __init__(self) -> None:
-        self.items: dict[tuple[str, str], bytes] = {}
-        self.labels: dict[tuple[str, str], str] = {}
+        self.login = LOGIN
+        self.items: dict[tuple[str, str, str], bytes] = {}
         self.calls: list[tuple[list[str], bytes]] = []
         self.failure: ProcessResult | None = None
 
@@ -74,8 +77,11 @@ class FakeSecurity:
 
     def _command(self, words: list[str]) -> ProcessResult:
         command, *rest = words
+        if command == "login-keychain":
+            assert not rest
+            return ProcessResult(0, f'    "{self.login}"\n'.encode(), b"")
         options: dict[str, str] = {}
-        while rest:
+        while len(rest) > 1 or rest[0].startswith("-"):
             flag = rest.pop(0)
             options[flag] = "" if flag in ("-U", "-w", "-g") else rest.pop(0)
         if command not in (
@@ -84,11 +90,10 @@ class FakeSecurity:
             "delete-generic-password",
         ):
             return ProcessResult(1, b"", b"unknown command")
-        key = (options.pop("-s"), options.pop("-a"))
+        key = (rest[0], options.pop("-s"), options.pop("-a"))
         if command == "add-generic-password":
             assert options.keys() == {"-U", "-l", "-X"}
             self.items[key] = bytes.fromhex(options["-X"])
-            self.labels[key] = options["-l"]
             return ProcessResult(0, b"", b"")
         if key not in self.items:
             return ProcessResult(44, b"", b"could not be found")
@@ -232,14 +237,16 @@ def test_exact_commands(security: FakeSecurity, store: KeychainSecretStore) -> N
     store.delete(NAME)
     item = ["-s", SERVICE, "-a", NAME]
     assert security.calls == [
-        ([SECURITY, "find-generic-password", *item], b""),
+        ([SECURITY, "login-keychain"], b""),
+        ([SECURITY, "find-generic-password", *item, LOGIN], b""),
         (
             [SECURITY, "-i"],
             b"add-generic-password -U -s homesentinel-v2-test -a router/password"
-            b' -l "HomeSentinel v2 router/password" -X 733363726574\n',
+            b' -l "HomeSentinel v2 router/password" -X 733363726574'
+            b' "/Users/owner/Library/Keychains/login.keychain-db"\n',
         ),
-        ([SECURITY, "find-generic-password", *item, "-w"], b""),
-        ([SECURITY, "delete-generic-password", *item], b""),
+        ([SECURITY, "find-generic-password", *item, "-w", LOGIN], b""),
+        ([SECURITY, "delete-generic-password", *item, LOGIN], b""),
     ]
 
 
@@ -249,13 +256,15 @@ def test_no_argument_holds_the_value(
 ) -> None:
     store.set(NAME, value)
     store.get(NAME)
-    fixed = {SECURITY, "-i", "find-generic-password", "-s", SERVICE, "-a", NAME, "-w", "-g"}
+    fixed = {SECURITY, "-i", "login-keychain", "find-generic-password", "-s", SERVICE}
+    fixed |= {"-a", NAME, "-w", "-g", LOGIN}
     assert {argument for arguments, _ in security.calls for argument in arguments} <= fixed
 
 
 def test_the_longest_name_and_service_leave_room_for_the_longest_value(
     security: FakeSecurity,
 ) -> None:
+    security.login = "/Users/" + "u" * 200 + "/Library/Keychains/login.keychain-db"
     store = KeychainSecretStore("s" * 64, runner=security)
     store.set("router/ssh_key_passphrase", "x" * MAX_VALUE_BYTES)
     assert store.get("router/ssh_key_passphrase") == "x" * MAX_VALUE_BYTES
@@ -291,7 +300,7 @@ def test_a_missing_item_is_looked_up_again(
 ) -> None:
     with pytest.raises(SecretMissingError):
         store.get(NAME)
-    security.items[SERVICE, NAME] = b"set by another process"
+    security.items[LOGIN, SERVICE, NAME] = b"set by another process"
     assert store.get(NAME) == "set by another process"
 
 
@@ -310,6 +319,7 @@ def test_bad_service_names_are_refused(service: str) -> None:
 def test_other_failures_are_errors_without_the_output(
     security: FakeSecurity, store: KeychainSecretStore, status: int
 ) -> None:
+    store.exists(NAME)  # finds the login Keychain
     security.failure = ProcessResult(status, b"canary", b"canary")
     calls = (store.get, store.exists, store.delete, lambda name: store.set(name, "canary"))
     for call in calls:
@@ -323,6 +333,7 @@ def test_other_failures_are_errors_without_the_output(
 def test_status_44_on_a_write_is_a_failure(
     security: FakeSecurity, store: KeychainSecretStore
 ) -> None:
+    store.exists(NAME)  # finds the login Keychain
     security.failure = ProcessResult(44, b"", b"")
     with pytest.raises(KeychainError, match="status 44"):
         store.set(NAME, "one")
@@ -332,10 +343,99 @@ def test_status_44_on_a_write_is_a_failure(
 def test_items_that_hold_no_text_are_errors(
     security: FakeSecurity, store: KeychainSecretStore, stored: bytes
 ) -> None:
-    security.items[SERVICE, NAME] = stored
+    security.items[LOGIN, SERVICE, NAME] = stored
     with pytest.raises(KeychainError) as caught:
         store.get(NAME)
     assert caught.value.__context__ is None
+
+
+def test_every_command_targets_the_login_keychain(
+    security: FakeSecurity, store: KeychainSecretStore
+) -> None:
+    other = ("/Users/owner/other.keychain", SERVICE, NAME)
+    security.items[other] = b"0f0f"
+    assert not store.exists(NAME)
+    assert store.delete(NAME) is False
+    with pytest.raises(SecretMissingError):
+        store.get(NAME)
+    store.set(NAME, "0a0b0c")  # its read needs the second lookup
+    assert store.get(NAME) == "0a0b0c"
+    assert store.delete(NAME) is True
+    assert security.items == {other: b"0f0f"}
+    commands = [arguments for arguments, _ in security.calls if "generic-password" in arguments[1]]
+    assert {"-w", "-g"} <= {word for arguments in commands for word in arguments}
+    assert {arguments[-1] for arguments in commands} == {LOGIN}
+    assert sum(arguments[1] == "login-keychain" for arguments, _ in security.calls) == 1
+
+
+def test_the_keychain_path_is_quoted_on_the_input_line(security: FakeSecurity) -> None:
+    security.login = "/Volumes/a \\ \"b\"; quit 'c'/login.keychain-db"
+    store = KeychainSecretStore(SERVICE, runner=security)
+    store.set(NAME, "one")
+    assert security.items == {(security.login, SERVICE, NAME): b"one"}
+    assert store.get(NAME) == "one"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        ProcessResult(1, b'    "/a"\n', b""),
+        ProcessResult(0, b"", b""),
+        ProcessResult(0, b'    "relative"\n', b""),
+        ProcessResult(0, b'    "/a"\n    "/b"\n', b""),
+        ProcessResult(0, b'    "/a\xff"\n', b""),
+    ],
+)
+def test_without_a_login_keychain_nothing_else_runs(
+    security: FakeSecurity, store: KeychainSecretStore, result: ProcessResult
+) -> None:
+    security.failure = result
+    for call in (store.get, store.exists, store.delete, lambda name: store.set(name, "x")):
+        with pytest.raises(KeychainError, match="login Keychain"):
+            call(NAME)
+    assert {tuple(arguments) for arguments, _ in security.calls} == {(SECURITY, "login-keychain")}
+
+
+def test_a_line_that_security_would_split_is_not_sent(security: FakeSecurity) -> None:
+    security.login = "/" + "x" * 1000
+    store = KeychainSecretStore(SERVICE, runner=security)
+    with pytest.raises(KeychainError, match="too long"):
+        store.set(NAME, "x" * MAX_VALUE_BYTES)
+    assert [arguments[1] for arguments, _ in security.calls] == ["login-keychain"]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [(b"0a0b0c", b"new\nvalue"), (b"new\nvalue", b"0a0b0c"), (b"a\n", b"b\n"), (b"0a", b"0b")],
+)
+def test_a_change_between_the_two_lookups_gives_the_new_value(
+    security: FakeSecurity, first: bytes, second: bytes
+) -> None:
+    def runner(arguments: Sequence[str], stdin: bytes) -> ProcessResult:
+        if "-g" in arguments:
+            security.items[LOGIN, SERVICE, NAME] = second
+        return security(arguments, stdin)
+
+    security.items[LOGIN, SERVICE, NAME] = first
+    store = KeychainSecretStore(SERVICE, runner=runner)
+    assert store.get(NAME) == second.decode()
+    assert store.get(NAME) == second.decode()
+
+
+def test_an_item_that_keeps_changing_is_an_error_and_is_not_cached(security: FakeSecurity) -> None:
+    changing = True
+
+    def runner(arguments: Sequence[str], stdin: bytes) -> ProcessResult:
+        if changing and "find-generic-password" in arguments:
+            security.items[LOGIN, SERVICE, NAME] = b"0a" if "-w" in arguments else b"canary\n"
+        return security(arguments, stdin)
+
+    store = KeychainSecretStore(SERVICE, runner=runner)
+    with pytest.raises(KeychainError, match="consistent") as caught:
+        store.get(NAME)
+    assert "canary" not in str(caught.value)
+    changing = False
+    assert store.get(NAME) == "canary\n"
 
 
 def test_unexpected_output_of_the_second_read_is_an_error(security: FakeSecurity) -> None:
@@ -345,7 +445,7 @@ def test_unexpected_output_of_the_second_read_is_an_error(security: FakeSecurity
 
     store = KeychainSecretStore(SERVICE, runner=runner)
     store.set(NAME, "0a0b0c")
-    with pytest.raises(KeychainError, match="unexpected output") as caught:
+    with pytest.raises(KeychainError, match="consistent") as caught:
         store.get(NAME)
     assert "canary" not in str(caught.value)
 
@@ -374,3 +474,53 @@ def test_run_process_gives_up_after_the_time_limit(monkeypatch: pytest.MonkeyPat
 def test_run_process_reports_a_program_that_cannot_start() -> None:
     with pytest.raises(KeychainError, match="cannot start /nonexistent/security"):
         keychain.run_process(["/nonexistent/security"], b"")
+
+
+# The helpers of the test on the owner's Mac, which CI skips
+
+
+@pytest.fixture(scope="module")
+def mac_test() -> Any:
+    path = Path(__file__).parents[2] / "integration/test_keychain_macos.py"
+    spec = importlib.util.spec_from_file_location("keychain_macos_helpers", path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_mac_test_refuses_to_run_over_existing_items(mac_test: Any) -> None:
+    store = MemorySecretStore({"deco/password": "old"})
+    with (
+        pytest.raises(pytest.fail.Exception, match="deco/password"),
+        mac_test.created_items(lambda: store),
+    ):
+        pytest.fail("the test body ran")
+    assert store.get("deco/password") == "old"
+
+
+def test_mac_test_deletes_only_what_it_tried_to_create(mac_test: Any) -> None:
+    class HalfBroken(MemorySecretStore):
+        def set(self, name: str, value: str) -> None:
+            super().set(name, value)
+            raise KeychainError("failed after the write")
+
+    store = HalfBroken()
+    with (
+        pytest.raises(KeychainError, match="after the write"),
+        mac_test.created_items(lambda: store) as items,
+    ):
+        MemorySecretStore.set(store, "deco/password", "made by someone else")
+        items.set(NAME, "one")
+    assert not store.exists(NAME)
+    assert store.get("deco/password") == "made by someone else"
+
+
+def test_mac_test_keeps_no_process_listing(mac_test: Any) -> None:
+    listing = b"1 app --token private\n2 /usr/bin/security -i\n"
+    assert mac_test.examine(listing, "canary") == (True, False)
+    assert mac_test.examine(b"1 app --token private\n", "canary") == (False, False)
+    assert mac_test.examine(listing + b"3 x canary\n", "canary") == (True, True)
+    assert mac_test.examine(listing + b"3 x 63616E617279\n", "canary") == (True, True)
+    assert "private" not in repr(mac_test.examine(listing, "canary"))

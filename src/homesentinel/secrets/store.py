@@ -4,8 +4,8 @@ from collections.abc import Callable
 from typing import Protocol
 
 # `security -i` splits an input line after 4096 bytes and runs the rest as another command. This
-# limit keeps the line of a write, which holds the value in hex, below that.
-MAX_VALUE_BYTES = 1900
+# limit keeps the line of a write, which holds the value in hex and a Keychain path, below that.
+MAX_VALUE_BYTES = 1800
 
 type ReadHook = Callable[[str, str], None]
 """Called with the item name and the value on every read, before the reader gets the value."""

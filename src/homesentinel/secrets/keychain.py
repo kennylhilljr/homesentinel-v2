@@ -22,6 +22,9 @@ SECURITY = "/usr/bin/security"
 TIMEOUT_S = 30.0  # a locked Keychain can make `security` wait for an answer that never comes
 
 _STATUS_MISSING = 44
+_MAX_LINE_BYTES = 4096  # `security -i` runs the rest of a longer line as another command
+_READ_ATTEMPTS = 3
+_LOGIN_KEYCHAIN = re.compile(r'\s*"(/[^\n]*)"\s*')
 _SERVICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _HEX = re.compile(rb"(?:[0-9a-f]{2})+")
 _NOT_PRINTABLE = re.compile(rb"[^ -~]")
@@ -58,7 +61,10 @@ def run_process(arguments: Sequence[str], stdin: bytes) -> ProcessResult:
 
 
 class KeychainSecretStore:
-    """Generic password items under one service name.
+    """Generic password items under one service name in the login Keychain.
+
+    Each command names that Keychain, because `security` otherwise writes to the default one and
+    searches all that are configured.
 
     Values stay in memory after the first read. A change by another process is seen only by a new
     store.
@@ -76,6 +82,7 @@ class KeychainSecretStore:
         self._service = service
         self._on_read = on_read
         self._runner = runner
+        self._login_keychain: str | None = None
         self._cache: dict[str, str] = {}
         self._lock = Lock()  # keeps a read from caching a value that a write just replaced
 
@@ -96,11 +103,13 @@ class KeychainSecretStore:
         # the status of the write. The end of the input ends it.
         line = (
             f"add-generic-password -U -s {self._service} -a {item.name}"
-            f' -l "{item.label}" -X {data.hex()}\n'
-        )
+            f' -l "{item.label}" -X {data.hex()} {_quoted(self._keychain())}\n'
+        ).encode()
+        if len(line) > _MAX_LINE_BYTES:
+            raise KeychainError(f"the path of the login Keychain is too long to write {item.name}")
         with self._lock:
             self._cache.pop(name, None)
-            result = self._runner([SECURITY, "-i"], line.encode("ascii"))
+            result = self._runner([SECURITY, "-i"], line)
         if result.status != 0:
             raise _failure("write", item, result)
 
@@ -113,11 +122,24 @@ class KeychainSecretStore:
     def exists(self, name: str) -> bool:
         return self._run("find-generic-password", keychain_item(name)) is not None
 
+    def _keychain(self) -> str:
+        """Return the path of the login Keychain, which `security` is asked for once."""
+        if self._login_keychain is None:
+            result = self._runner([SECURITY, "login-keychain"], b"")
+            if result.status != 0:
+                raise KeychainError(
+                    f"cannot find the login Keychain: security exited with status {result.status}"
+                )
+            match = _LOGIN_KEYCHAIN.fullmatch(result.stdout.decode(errors="replace"))
+            if match is None or "\ufffd" in match[1]:
+                raise KeychainError("cannot find the login Keychain: unexpected output of security")
+            self._login_keychain = match[1]
+        return self._login_keychain
+
     def _run(self, command: str, item: KeychainItem, *options: str) -> ProcessResult | None:
         """Run a command on one item; return None if the item is missing."""
-        result = self._runner(
-            [SECURITY, command, "-s", self._service, "-a", item.name, *options], b""
-        )
+        target = ["-s", self._service, "-a", item.name, *options, self._keychain()]
+        result = self._runner([SECURITY, command, *target], b"")
         if result.status == _STATUS_MISSING:
             return None
         if result.status != 0:
@@ -125,15 +147,12 @@ class KeychainSecretStore:
         return result
 
     def _read(self, item: KeychainItem) -> str:
-        result = self._run("find-generic-password", item, "-w")
-        if result is None:
-            raise SecretMissingError(item.name)
-        data = result.stdout.removesuffix(b"\n")
-        # `-w` prints a value with any byte outside printable ASCII as hex, without saying so.
-        if _HEX.fullmatch(data):
-            decoded = bytes.fromhex(data.decode("ascii"))
-            if _NOT_PRINTABLE.search(decoded) and self._is_shown_as_hex(item):
-                data = decoded
+        for _ in range(_READ_ATTEMPTS):
+            data = self._read_bytes(item)
+            if data is not None:
+                break
+        else:
+            raise KeychainError(f"no consistent read of the Keychain item {item.name}")
         if not data:
             raise KeychainError(f"the Keychain item is empty: {item.name}")
         try:
@@ -142,16 +161,34 @@ class KeychainSecretStore:
             pass  # raised below, because this exception holds the value
         raise KeychainError(f"the Keychain item is not UTF-8 text: {item.name}")
 
-    def _is_shown_as_hex(self, item: KeychainItem) -> bool:
-        """Tell hex output from a value that is itself hex digits: `-g` marks the difference."""
-        result = self._run("find-generic-password", item, "-g")
+    def _read_bytes(self, item: KeychainItem) -> bytes | None:
+        """Return the stored bytes, or None if two lookups did not agree on them."""
+        shown = self._find(item, "-w").stdout.removesuffix(b"\n")
+        # `-w` prints a value with any byte outside printable ASCII as hex, without saying so.
+        if not _HEX.fullmatch(shown):
+            return shown
+        decoded = bytes.fromhex(shown.decode("ascii"))
+        if not _NOT_PRINTABLE.search(decoded):
+            return shown
+        # `-g` marks hex. Another process can change the item between the two lookups, so the
+        # second one must show the same value.
+        marked = self._find(item, "-g").stderr.removesuffix(b"\n")
+        if marked == b'password: "' + shown + b'"':
+            return shown
+        if marked.partition(b"  ")[0] == b"password: 0x" + shown.upper():
+            return decoded
+        return None
+
+    def _find(self, item: KeychainItem, option: str) -> ProcessResult:
+        result = self._run("find-generic-password", item, option)
         if result is None:
             raise SecretMissingError(item.name)
-        if result.stderr.startswith(b"password: 0x"):
-            return True
-        if result.stderr.startswith(b'password: "'):
-            return False
-        raise KeychainError(f"unexpected output of security for {item.name}")
+        return result
+
+
+def _quoted(word: str) -> str:
+    """Quote a word for an input line of `security -i`."""
+    return '"' + word.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def _failure(action: str, item: KeychainItem, result: ProcessResult) -> KeychainError:

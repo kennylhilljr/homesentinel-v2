@@ -2,19 +2,27 @@
 
 HS_KEYCHAIN_TESTS=1 uv run pytest -m macos tests/integration/test_keychain_macos.py -q
 
-It touches only the service name homesentinel-v2-test and deletes what it created.
+It touches only the service name homesentinel-v2-test, refuses to run if its items already exist,
+and deletes what it created.
 """
 
 import os
 import subprocess
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from typing import NamedTuple
 from uuid import uuid4
 
 import pytest
 
-from homesentinel.secrets.keychain import KeychainSecretStore, ProcessResult
+from homesentinel.secrets.keychain import KeychainSecretStore, ProcessResult, run_process
 from homesentinel.secrets.names import KEYCHAIN_SERVICE
-from homesentinel.secrets.store import MAX_VALUE_BYTES, SecretMissingError
+from homesentinel.secrets.store import (
+    MAX_VALUE_BYTES,
+    SecretMissingError,
+    SecretStore,
+    SecretStoreError,
+)
 
 pytestmark = [
     pytest.mark.macos,
@@ -34,15 +42,61 @@ def fresh_store() -> KeychainSecretStore:
     return KeychainSecretStore(TEST_SERVICE)
 
 
-@pytest.fixture(autouse=True)
-def _clean_up() -> Iterator[None]:
-    assert TEST_SERVICE != KEYCHAIN_SERVICE
+class Items:
+    """Writes test items and remembers each one, also when the write fails."""
+
+    def __init__(self, build: Callable[[], SecretStore]) -> None:
+        self._build = build
+        self.attempted: set[str] = set()
+
+    def set(self, name: str, value: str, store: SecretStore | None = None) -> None:
+        assert name in (NAME, OTHER), "only these names were checked to be absent"
+        self.attempted.add(name)
+        (store or self._build()).set(name, value)
+
+
+@contextmanager
+def created_items(build: Callable[[], SecretStore]) -> Iterator[Items]:
+    """Refuse to start over existing items; at the end delete only those the test wrote."""
+    existing = [name for name in (NAME, OTHER) if build().exists(name)]
+    if existing:
+        pytest.fail(f"{TEST_SERVICE} already holds {existing}; check and delete them first")
+    items = Items(build)
     try:
-        yield
+        yield items
     finally:
-        for name in (NAME, OTHER):
-            fresh_store().delete(name)
-        assert not any(fresh_store().exists(name) for name in (NAME, OTHER))
+        left = []
+        for name in sorted(items.attempted):
+            try:
+                build().delete(name)
+                if build().exists(name):
+                    left.append(name)
+            except SecretStoreError:
+                left.append(name)
+        if left:
+            pytest.fail(f"could not delete {left} of {TEST_SERVICE}")
+
+
+@pytest.fixture
+def items() -> Iterator[Items]:
+    assert TEST_SERVICE != KEYCHAIN_SERVICE
+    with created_items(fresh_store) as created:
+        yield created
+
+
+class Sighting(NamedTuple):
+    """All that is kept of a process listing, which can hold secrets of other programs."""
+
+    security_runs: bool
+    value_shown: bool
+
+
+def examine(listing: bytes, value: str) -> Sighting:
+    data = value.encode()
+    return Sighting(
+        security_runs=b"/usr/bin/security -i" in listing,
+        value_shown=data in listing or data.hex().encode() in listing.lower(),
+    )
 
 
 @pytest.mark.parametrize(
@@ -60,21 +114,21 @@ def _clean_up() -> Iterator[None]:
     ],
     ids=["plain", "quotes", "semicolons", "newlines", "utf8", "shell", "hex", "hex-text", "long"],
 )
-def test_round_trip(value: str) -> None:
-    fresh_store().set(NAME, value)
+def test_round_trip(items: Items, value: str) -> None:
+    items.set(NAME, value)
     assert fresh_store().exists(NAME)
     assert fresh_store().get(NAME) == value
 
 
-def test_update() -> None:
-    fresh_store().set(NAME, "one")
-    fresh_store().set(NAME, "two")
+def test_update(items: Items) -> None:
+    items.set(NAME, "one")
+    items.set(NAME, "two")
     assert fresh_store().get(NAME) == "two"
 
 
-def test_delete_leaves_other_items() -> None:
-    fresh_store().set(NAME, "one")
-    fresh_store().set(OTHER, "two")
+def test_delete_leaves_other_items(items: Items) -> None:
+    items.set(NAME, "one")
+    items.set(OTHER, "two")
     assert fresh_store().delete(NAME) is True
     assert not fresh_store().exists(NAME)
     assert fresh_store().delete(NAME) is False
@@ -83,16 +137,20 @@ def test_delete_leaves_other_items() -> None:
     assert fresh_store().get(OTHER) == "two"
 
 
-def test_ps_never_shows_the_value() -> None:
+def test_ps_never_shows_the_value(items: Items) -> None:
     value = f"HSCANARY-{uuid4()}"
-    listings: list[str] = []
+    sightings: list[Sighting] = []
 
     def ps() -> None:
-        done = subprocess.run(["ps", "-axww"], capture_output=True, check=True)
-        listings.append(done.stdout.decode(errors="replace"))
+        command = ["ps", "-axww"]
+        sightings.append(
+            examine(subprocess.run(command, capture_output=True, check=False).stdout, value)
+        )
 
     def watched(arguments: Sequence[str], stdin: bytes) -> ProcessResult:
-        """Run the store's command, and list processes before and after it gets its input."""
+        """Run the command, and list processes before and after the write gets its input."""
+        if "-i" not in arguments:
+            return run_process(arguments, stdin)
         with subprocess.Popen(
             arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         ) as process:
@@ -104,10 +162,9 @@ def test_ps_never_shows_the_value() -> None:
             stdout, stderr = process.communicate()
         return ProcessResult(process.returncode, stdout, stderr)
 
-    KeychainSecretStore(TEST_SERVICE, runner=watched).set(NAME, value)
-    assert len(listings) == 2
-    for listing in listings:
-        assert "/usr/bin/security -i" in listing
-        assert value not in listing
-        assert value.encode().hex() not in listing.lower()
+    items.set(NAME, value, KeychainSecretStore(TEST_SERVICE, runner=watched))
+    seen_running = [sighting.security_runs for sighting in sightings]
+    seen_value = [sighting.value_shown for sighting in sightings]
+    assert seen_running == [True, True], "ps did not list the running write"
+    assert seen_value == [False, False], "ps showed the value"
     assert fresh_store().get(NAME) == value
