@@ -103,7 +103,7 @@ This component needs no credentials of its own; Deco access belongs to the [mesh
 ## 8. Out of scope
 
 - Name targets other than the Deco mesh.
-- Smart home control and Alarm.com (scope change 1).
+- Smart home control and home security (scope change 1).
 - Matching devices by name similarity.
 
 ## 9. Open questions

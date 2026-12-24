@@ -14,7 +14,7 @@ v2 is built in its own public repository, `homesentinel-v2`. No v2 code, docs or
 1. a consistent snapshot copy of the v1 database made by the migration tooling (never the live file), and
 2. the v1 credential sources, read once by the credential migration command on the Mac, which writes only to the Keychain.
 
-The migration reads the v1 installation folder above by default; the path is configurable. v1 keeps running until cutover, and stays installed (stopped) for rollback until the owner retires it.
+The migration reads the v1 installation folder above by default; the path is configurable. v1 keeps running until cutover, except for the cutover rehearsal and a short pause if the normal snapshot fails, and stays installed (stopped) for rollback until the owner retires it.
 
 ## Consequences
 
