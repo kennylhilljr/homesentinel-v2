@@ -110,6 +110,8 @@ Cutover requires every row to be green (G1). A row is green when every listed ac
 | Local service tables and the restart and stop buttons | v2 has its own status model; service control is a CLI concern | Platform |
 | Nightly deletion of dismissed alerts | closed alerts are history | Events |
 | `HOMESENTINEL_API_KEY`, `CORS_ORIGINS`, `BACKEND_PORT`, `HOMESENTINEL_SERVICE_CONTROLS_ENABLED` | no meaning in v2 | this PRD |
+| `HOMESENTINEL_HOST`, `HOMESENTINEL_UI_PORT`, `HOMESENTINEL_FRONTEND_HOST`, `HOMESENTINEL_PROXY_TARGET`, `HOMESENTINEL_ALLOW_INSECURE_BIND` | they say where v1's own servers listen and where its frontend finds the backend; v2 has its own server settings | this PRD |
+| `LOG_LEVEL` | it controls v1's log; v2 has its own log level setting | this PRD |
 | Older v1 database copies | only the database the running v1 uses is read | this PRD |
 | v1's theme choice | I pick a theme once | UI |
 

@@ -673,6 +673,8 @@ Every test of every component PRD appears below in PRD order, followed by the te
 | AT-MIG-52 | NFR-3.80 | migration/perf | M2 | M2-01 | yes | Given the `full` synthetic scenario, when a full import and then an incremental import run, then they finish in under 5 minutes and under 1 minute respectively. (added in test plan) |
 | AT-MIG-53 | reserved | n/a | n/a | n/a | n/a | Merged into AT-CELL-51; id reserved. |
 | AT-MIG-54 | FR-38.5 | migration | M2 | M2-01 | yes | Given synthetic v1 databases that record migrations 001 only, 001 to 012, and 001 to 019, when the plan and the import run on each, then the plan has no schema finding, tables and columns that a database does not have yet count as empty, and every import report balances. (added in test plan) |
+| AT-MIG-55 | FR-38.3 | migration | M2 | M2-01 | yes | Given `hs migrate snapshot --pause-v1` killed after v1's agents stop, or a pause whose read fails, when the pause ends or is run again, then v1 runs, every agent is loaded and enabled or disabled as it was before the first pause, and no record is left. (added in test plan) |
+| AT-MIG-56 | FR-40.7, FR-40.9 | migration | M4 | M4-05 | yes | Given a cutover that failed and was reversed, when v1's agents change and a second cutover is rolled back, then the cutover time and the agents are those of the second one; given an agent that was not loaded or was disabled before, when a rollback, a rehearsal or a reversed cutover ends, then it is as it was, also after the next login; given a cutover, rehearsal or pause that was killed after v1 stopped, then a new cutover refuses and names the rollback, and the rollback starts v1. (added in test plan) |
 
 ## 5. Traceability matrix
 
@@ -719,9 +721,9 @@ Built by inverting the Proves column of section 4, so the two cannot disagree. "
 | FR-35 | FR-35.1 to FR-35.4 | 5 tests | every active sub-ID covered |
 | FR-36 | FR-36.1 to FR-36.27 | 30 tests | every active sub-ID covered |
 | FR-37 | FR-37.1 to FR-37.5 | 5 tests | every active sub-ID covered |
-| FR-38 | FR-38.1 to FR-38.20 | 29 tests | every active sub-ID covered |
+| FR-38 | FR-38.1 to FR-38.20 | 30 tests | every active sub-ID covered |
 | FR-39 | FR-39.1 to FR-39.11 | 15 tests | every active sub-ID covered |
-| FR-40 | FR-40.1 to FR-40.12 (FR-40.2 and FR-40.8 reserved) | 19 tests | every active sub-ID covered |
+| FR-40 | FR-40.1 to FR-40.12 (FR-40.2 and FR-40.8 reserved) | 21 tests | every active sub-ID covered |
 
 | Parent ID | Component sub-IDs | Tests |
 |---|---|---|
@@ -1142,7 +1144,7 @@ Built by inverting the Proves column of section 4, so the two cannot disagree. "
 |---|---|---|---|
 | FR-38.1 | No migration step writes, renames, changes permissions on or deletes any file of v1 (its tree, its data directory ... | AT-MIG-01 |  |
 | FR-38.2 | The v1 database is read only through a consistent snapshot taken while v1 keeps running, never by queries against ... | AT-MIG-03 |  |
-| FR-38.3 | Every step is idempotent and resumable: re-running a finished step changes nothing, and re-running an interrupted ... | AT-MIG-11, AT-MIG-12 |  |
+| FR-38.3 | Every step is idempotent and resumable: re-running a finished step changes nothing, and re-running an interrupted ... | AT-MIG-11, AT-MIG-12, AT-MIG-55 (added) |  |
 | FR-38.4 | Every step ends with its own verification and a report that contains names, counts, checksums and statuses, never a ... | AT-MIG-40 (added) | gap in the PRD, filled |
 | FR-38.5 | A preflight plan finds v1 (default path configurable), decides which database the running v1 uses, checks the schema ... | AT-MIG-02, AT-MIG-13, AT-MIG-38, AT-MIG-54 (added) |  |
 | FR-38.6 | Every v1 device becomes a v2 device keyed by its normalized MAC. v1 rows whose MACs differ only in case or ... | AT-PRES-32, AT-MIG-04, AT-MIG-06 |  |
@@ -1177,9 +1179,9 @@ Built by inverting the Proves column of section 4, so the two cannot disagree. "
 | FR-40.4 | The parallel run lasts at least 7 days by default; I decide the length | AT-MIG-25, AT-MIG-49 (added) | also LIVE-14 |
 | FR-40.5 | Rollback is rehearsed at least once before cutover, end to end, in a window I choose | AT-MIG-31 | also LIVE-16 |
 | FR-40.6 | Cutover is one command with ordered steps: final credential re-sync, stop v1 without uninstalling it, final ... | AT-MESH-25, AT-MIG-26, AT-MIG-36, AT-MIG-50 (added) | also LIVE-18 |
-| FR-40.7 | If any cutover step fails, the steps already done are reversed automatically and v1 runs again | AT-MIG-27 |  |
+| FR-40.7 | If any cutover step fails, the steps already done are reversed automatically and v1 runs again | AT-MIG-27, AT-MIG-56 (added) |  |
 | FR-40.8 | Removed in scope change 2; id reserved | none | reserved (scope change 2) |
-| FR-40.9 | Rollback is one command that stops v2 and starts v1's services ... | AT-MIG-29, AT-MIG-36 |  |
+| FR-40.9 | Rollback is one command that stops v2 and starts v1's services ... | AT-MIG-29, AT-MIG-36, AT-MIG-56 (added) |  |
 | FR-40.10 | After a rollback, the next cutover keeps v2's own changes and imports what v1 recorded in the meantime | AT-MIG-07, AT-MIG-30 |  |
 | FR-40.11 | Retirement, after a stable period (default 30 days, my decision), archives v1's LaunchAgents and an archive copy of ... | AT-MIG-32 | also OWN-13 |
 | FR-40.12 | Retirement lists the migrated credentials and offers optional rotation at my own pace; rotation is never ... | AT-MIG-51 (added) | gap in the PRD, filled |
@@ -1190,7 +1192,7 @@ Built by inverting the Proves column of section 4, so the two cannot disagree. "
 
 ### 5.4 Gaps found and filled, and test counts
 
-Some component requirement IDs had no acceptance test in their PRD; each active one now has at least one test added by this plan (marked "gap in the PRD, filled" above). Further tests were added where a PRD test covered only part of its requirement's acceptance criterion (for example AT-PRES-47 for the second case of FR-5.2), and for cross-cutting properties that no PRD test stated (AT-PLAT-81 to AT-PLAT-83), plus AT-PLAT-84 so that work unit M0-06 has an acceptance test, and AT-PLAT-85 for the first credential entry rule of platform FR-28.9. AT-MIG-54 covers the range of v1 schemas the importer accepts, and AT-PLAT-86 the two settings that have no default. The cellular PRD defines AT-CELL-46 to AT-CELL-51 for the optional HiBoost integration (scope change 2). Two requirements are proven only by live checks, because they need the real network or a runtime upgrade on the Mac: NFR-1.63 (LIVE-06) and NFR-9.62 (LIVE-22). The manual rubric items of FR-26.14 and FR-26.15 are owner-judged (OWN-09); their automatic parts are tested.
+Some component requirement IDs had no acceptance test in their PRD; each active one now has at least one test added by this plan (marked "gap in the PRD, filled" above). Further tests were added where a PRD test covered only part of its requirement's acceptance criterion (for example AT-PRES-47 for the second case of FR-5.2), and for cross-cutting properties that no PRD test stated (AT-PLAT-81 to AT-PLAT-83), plus AT-PLAT-84 so that work unit M0-06 has an acceptance test, and AT-PLAT-85 for the first credential entry rule of platform FR-28.9. AT-MIG-55 and AT-MIG-56 cover the way back to v1 after an interrupted pause or cutover. AT-MIG-54 covers the range of v1 schemas the importer accepts, and AT-PLAT-86 the two settings that have no default. The cellular PRD defines AT-CELL-46 to AT-CELL-51 for the optional HiBoost integration (scope change 2). Two requirements are proven only by live checks, because they need the real network or a runtime upgrade on the Mac: NFR-1.63 (LIVE-06) and NFR-9.62 (LIVE-22). The manual rubric items of FR-26.14 and FR-26.15 are owner-judged (OWN-09); their automatic parts are tested.
 
 | Area | IDs in range | Removed (reserved) | From the PRD (active) | Added in this plan | Active tests |
 |---|---|---|---|---|---|
@@ -1202,8 +1204,8 @@ Some component requirement IDs had no acceptance test in their PRD; each active 
 | INS | 01 to 40 | 2 | 25 | 13 | 38 |
 | PLAT | 01 to 86 | 0 | 37 | 49 | 86 |
 | UI | 01 to 41 | 0 | 34 | 7 | 41 |
-| MIG | 01 to 54 | 3 | 37 | 14 | 51 |
-| total | | 64 | 263 | 151 | 414 |
+| MIG | 01 to 56 | 3 | 37 | 16 | 53 |
+| total | | 64 | 263 | 153 | 416 |
 
 ### 5.5 Registry of allocated IDs
 
@@ -1360,7 +1362,7 @@ Parent exit: import report clean; every active integration authenticates with mi
 
 | Part | Required |
 |---|---|
-| New acceptance tests (121) | AT-PRES-06, AT-PRES-15, AT-PRES-19, AT-PRES-28, AT-PRES-32, AT-PRES-33, AT-PRES-46, AT-PRES-48; AT-EVT-30; AT-MESH-01 to AT-MESH-13, AT-MESH-20, AT-MESH-21, AT-MESH-23, AT-MESH-24, AT-MESH-26, AT-MESH-27, AT-MESH-30 to AT-MESH-33, AT-MESH-35 to AT-MESH-38, AT-MESH-43 to AT-MESH-45; AT-CELL-01 to AT-CELL-03, AT-CELL-08, AT-CELL-13 to AT-CELL-18, AT-CELL-24 to AT-CELL-28, AT-CELL-31, AT-CELL-33, AT-CELL-35, AT-CELL-38 to AT-CELL-42, AT-CELL-44 to AT-CELL-51; AT-ALX-30 to AT-ALX-32, AT-ALX-37; AT-PLAT-25, AT-PLAT-37, AT-PLAT-52, AT-PLAT-61, AT-PLAT-72, AT-PLAT-85; AT-UI-11, AT-UI-23; AT-MIG-01 to AT-MIG-09, AT-MIG-11 to AT-MIG-24, AT-MIG-34, AT-MIG-35, AT-MIG-37 to AT-MIG-48, AT-MIG-52, AT-MIG-54 |
+| New acceptance tests (122) | AT-PRES-06, AT-PRES-15, AT-PRES-19, AT-PRES-28, AT-PRES-32, AT-PRES-33, AT-PRES-46, AT-PRES-48; AT-EVT-30; AT-MESH-01 to AT-MESH-13, AT-MESH-20, AT-MESH-21, AT-MESH-23, AT-MESH-24, AT-MESH-26, AT-MESH-27, AT-MESH-30 to AT-MESH-33, AT-MESH-35 to AT-MESH-38, AT-MESH-43 to AT-MESH-45; AT-CELL-01 to AT-CELL-03, AT-CELL-08, AT-CELL-13 to AT-CELL-18, AT-CELL-24 to AT-CELL-28, AT-CELL-31, AT-CELL-33, AT-CELL-35, AT-CELL-38 to AT-CELL-42, AT-CELL-44 to AT-CELL-51; AT-ALX-30 to AT-ALX-32, AT-ALX-37; AT-PLAT-25, AT-PLAT-37, AT-PLAT-52, AT-PLAT-61, AT-PLAT-72, AT-PLAT-85; AT-UI-11, AT-UI-23; AT-MIG-01 to AT-MIG-09, AT-MIG-11 to AT-MIG-24, AT-MIG-34, AT-MIG-35, AT-MIG-37 to AT-MIG-48, AT-MIG-52, AT-MIG-54, AT-MIG-55 |
 | Legs required here (tests whose main milestone differs) | AT-ALX-36 (alert), AT-UI-33 (summary) |
 | Cross-cutting groups (section 3) | all of section 3; the canary run now covers the migration outputs (AT-MIG-18) and the new adapters; 3.3 adds the Deco, JSON-RPC and HiBoost budgets |
 | Live checks (Appendix B) | LIVE-07 for `deco` (inside the supervised login) and `speedtest`, LIVE-08 (plan against the real v1), LIVE-09 (import, credentials and verify), LIVE-10 (supervised Deco verification), LIVE-11 (baseline reproduced), LIVE-12 (one real speed test), LIVE-13 (M2-13 read-only rename spike); from here on, the daily comparisons of LIVE-14 run with `hs migrate compare` (M2-17) |
@@ -1384,9 +1386,9 @@ Parent exit: v1 stopped; rollback rehearsed; after cutover, every control proven
 
 | Part | Required |
 |---|---|
-| New acceptance tests (15) | AT-MESH-25; AT-CELL-43; AT-UI-31; AT-MIG-25 to AT-MIG-27, AT-MIG-29 to AT-MIG-33, AT-MIG-36, AT-MIG-49 to AT-MIG-51 |
+| New acceptance tests (16) | AT-MESH-25; AT-CELL-43; AT-UI-31; AT-MIG-25 to AT-MIG-27, AT-MIG-29 to AT-MIG-33, AT-MIG-36, AT-MIG-49 to AT-MIG-51, AT-MIG-56 |
 | Cross-cutting groups (section 3) | all of section 3 |
-| Live checks (Appendix B) | LIVE-14 (daily compares, 3 green days), LIVE-16 (rehearsal), LIVE-17 (full run on the Mac and `hs migrate parity`), LIVE-18 (cutover), LIVE-06 repeated for the cutover checklist, and after cutover LIVE-19 (the live control proofs of the parent exit; it also records the write fixtures, spec 4.6) |
+| Live checks (Appendix B) | LIVE-14 (daily compares, 3 green days), LIVE-16 (rehearsal), LIVE-17 (full run on the Mac and `hs migrate parity`), LIVE-18 (cutover), LIVE-06 repeated for the cutover checklist, and after cutover LIVE-19 (the live control proofs of the parent exit; it also records the write fixtures, spec 4.6) and LIVE-07 for `hiboost`, if it is enabled |
 | Owner checks (Appendix B) | OWN-08 (parity review), OWN-04 (no re-entry through cutover); after the milestone: OWN-12 (30 days without a TP-Link lockout), OWN-13 (retirement decision) |
 
 ### 8.6 M5 Insights and agents
@@ -1465,7 +1467,7 @@ Generated from the Work units column of section 4. A unit's acceptance commands 
 | M1-14 | AT-EVT-29, AT-EVT-34, AT-EVT-37; AT-PLAT-20, AT-PLAT-77; AT-UI-02, AT-UI-03, AT-UI-08, AT-UI-22, AT-UI-38 |
 | M1-15 | AT-PRES-20, AT-PRES-22, AT-PRES-35, AT-PRES-42, AT-PRES-45, AT-PRES-50, AT-PRES-59; AT-UI-02, AT-UI-03, AT-UI-07, AT-UI-08, AT-UI-22, AT-UI-29, AT-UI-40 |
 | M1-16 | AT-PRES-30, AT-PRES-58; AT-UI-27, AT-UI-28 |
-| M2-01 | AT-PRES-32, AT-PRES-33; AT-EVT-30; AT-CELL-26, AT-CELL-43; AT-ALX-30; AT-INS-18; AT-PLAT-25; AT-MIG-01 to AT-MIG-09, AT-MIG-11 to AT-MIG-13, AT-MIG-34, AT-MIG-38 to AT-MIG-47, AT-MIG-52, AT-MIG-54 |
+| M2-01 | AT-PRES-32, AT-PRES-33; AT-EVT-30; AT-CELL-26, AT-CELL-43; AT-ALX-30; AT-INS-18; AT-PLAT-25; AT-MIG-01 to AT-MIG-09, AT-MIG-11 to AT-MIG-13, AT-MIG-34, AT-MIG-38 to AT-MIG-47, AT-MIG-52, AT-MIG-54, AT-MIG-55 |
 | M2-02 | AT-PLAT-52, AT-PLAT-85; AT-MIG-01, AT-MIG-14 to AT-MIG-22, AT-MIG-35 to AT-MIG-37, AT-MIG-40, AT-MIG-48 |
 | M2-03 | AT-CELL-01 to AT-CELL-03, AT-CELL-24, AT-CELL-28, AT-CELL-31, AT-CELL-33, AT-CELL-35, AT-CELL-45; AT-PLAT-21 |
 | M2-04 | AT-CELL-13 to AT-CELL-18, AT-CELL-27, AT-CELL-39 to AT-CELL-42, AT-CELL-44 |
@@ -1487,7 +1489,7 @@ Generated from the Work units column of section 4. A unit's acceptance commands 
 | M3-07 | AT-MESH-14; AT-PLAT-12, AT-PLAT-36; AT-UI-01 to AT-UI-03, AT-UI-12 to AT-UI-16, AT-UI-22, AT-UI-30, AT-UI-32, AT-UI-36, AT-UI-41 |
 | M3-08 | AT-ALX-33, AT-ALX-36; AT-UI-33, AT-UI-34 |
 | M3-09 | AT-MESH-28, AT-MESH-29; AT-ALX-34, AT-ALX-35, AT-ALX-38, AT-ALX-50; AT-UI-34 |
-| M4-05 | AT-MESH-25; AT-CELL-43; AT-UI-31; AT-MIG-01, AT-MIG-25 to AT-MIG-27, AT-MIG-29 to AT-MIG-33, AT-MIG-36, AT-MIG-40, AT-MIG-49 to AT-MIG-51 |
+| M4-05 | AT-MESH-25; AT-CELL-43; AT-UI-31; AT-MIG-01, AT-MIG-25 to AT-MIG-27, AT-MIG-29 to AT-MIG-33, AT-MIG-36, AT-MIG-40, AT-MIG-49 to AT-MIG-51, AT-MIG-56 |
 | M5-01 | AT-PRES-45; AT-EVT-08, AT-EVT-33; AT-INS-01 to AT-INS-06, AT-INS-09 to AT-INS-18, AT-INS-28 to AT-INS-33, AT-INS-39 |
 | M5-02 | AT-INS-19 to AT-INS-25, AT-INS-27, AT-INS-34 to AT-INS-40; AT-PLAT-21 |
 | M5-03 | AT-PRES-20, AT-PRES-35, AT-PRES-48; AT-EVT-29, AT-EVT-34; AT-MESH-14, AT-MESH-19; AT-CELL-48; AT-ALX-31; AT-INS-24, AT-INS-26; AT-PLAT-12, AT-PLAT-13, AT-PLAT-37, AT-PLAT-61, AT-PLAT-65, AT-PLAT-66, AT-PLAT-83 |
@@ -1505,7 +1507,7 @@ Live checks run on the owner's Mac against real systems, never in CI, each only 
 | LIVE-04 | Keychain round trip with `HS_KEYCHAIN_TESTS=1` and the test-only service name `homesentinel-v2-test` (spec 8.4), and the 24-hour no-prompt soak after install (AT-PLAT-34) | none external | FR-29.4; ADR 0003 | M0 |
 | LIVE-05 | `hs doctor` on the Mac: listeners on loopback only (`lsof`), `tailscale serve` targets the proxy listener, the stored Tailscale daemon path and team identifier match the running daemon, no Funnel | local only | NFR-1.60, FR-28.1, FR-28.2; spec Appendix A items 3 and 12 | M0 |
 | LIVE-06 | Port scan from another overlay node (only the proxy answers on 443) and from the internet (nothing answers); results recorded in the cutover checklist | none | NFR-1.63; G3 | M0, repeated at M4 |
-| LIVE-07 | Fixture recording with `tools/record_fixtures.py` per adapter; the Deco recording happens inside the supervised verification login | within each adapter's budget | NFR-7.60 | M1 (router, arp), M2 (others); `hiboost`, if it is enabled, only after cutover (FR-39.8) |
+| LIVE-07 | Fixture recording with `tools/record_fixtures.py` per adapter; the Deco recording happens inside the supervised verification login | within each adapter's budget | NFR-7.60 | M1 (router, arp), M2 (others), M4 (`hiboost`, if it is enabled, only after cutover, FR-39.8) |
 | LIVE-08 | `hs migrate plan` against the real v1 (`tests/migration/test_live_plan.py`) | read-only; in-memory snapshot | FR-38.5 | M2 |
 | LIVE-09 | Real import, credential migration (PIN plus `migrate`, or `migrate` before any PIN) and `hs migrate verify`; router `ok`, HiBoost `dormant` (or `postponed` if it is enabled), home security `dormant`, Alexa data listed as `not migrated`; no prompt for any secret | 1 SSH login, no other login | FR-38, FR-39; P-MIG-36 to P-MIG-38, P-MIG-40 | M2 |
 | LIVE-10 | `hs migrate verify --deco` at a quiet time (PIN, then `deco`) | exactly 1 Deco login; refused within an hour of another Deco login or after a v1 lockout | FR-16.12, FR-39.8, NFR-5.80 | M2 |
