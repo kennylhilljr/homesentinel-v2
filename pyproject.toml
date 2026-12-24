@@ -1,0 +1,72 @@
+[project]
+name = "homesentinel"
+version = "2.0.0.dev0"
+description = "Private monitor for a home network"
+readme = "README.md"
+requires-python = "==3.12.*"
+# fastapi 0.141.1 is the last release without opentelemetry-api, which AT-PLAT-75 refuses.
+dependencies = [
+    "asyncssh==2.25.0",
+    "cryptography==51.0.1",
+    "fastapi==0.141.1",
+    "httpx==0.29.0",
+    "pydantic==2.14.4",
+    "uvicorn==0.58.0",
+]
+
+[project.scripts]
+hs = "homesentinel.cli.main:main"
+
+[dependency-groups]
+dev = [
+    "mypy==2.5.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "ruff==0.17.8",
+]
+
+[build-system]
+requires = ["uv_build==0.11.13"]
+build-backend = "uv_build"
+
+# uv_build packages every file under src/homesentinel, git-ignored ones included. That is how
+# db/migrations/*.sql and the built UI in web_dist/ reach the wheel; do not exclude them here.
+[tool.uv.build-backend]
+module-name = "homesentinel"
+module-root = "src"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+# Ruff would also reformat the Python examples in the documents.
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["ASYNC", "B", "E", "F", "I", "RUF", "S", "SIM", "UP", "W"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S603", "S607"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# A -m option on the command line replaces this one.
+addopts = ["--import-mode=importlib", "--strict-config", "--strict-markers", "-m", "not live"]
+markers = [
+    "at(*ids): acceptance test ids that the test proves, for example AT-PLAT-28",
+    "live: calls a real device; needs HS_LIVE=1 and the owner's go-ahead",
+    "macos: needs macOS",
+    "perf: performance check",
+    "slow: takes longer than one second",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["homesentinel"]
