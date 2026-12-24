@@ -92,6 +92,23 @@ SHAPES = {
     "cut ssh key": PRIVATE_KEY[:80],
     "ssh key in json": json.dumps({"x": PRIVATE_KEY}),
     "rsa key": fake_key("RSA"),
+    "bearer under a key": "access_token=Bearer HSCANARY123",
+    "basic under a key": "token: basic HSCANARY123 and more",
+    "schemes under a key": "token=Bearer Bearer HSCANARY123",
+    "quoted after a scheme": 'token=Bearer "HSCANARY1 HSCANARY2"',
+    "digest under a key": 'token=Digest username="HSCANARY1", response="HSCANARY2"',
+    "scheme in json": json.dumps({"access_token": "Bearer HSCANARY123"}),
+    "encoded name": "https://router.test/?pass%77ord=HSCANARY123&x=1",
+    "encoded underscore": "a=1&api%5Fkey=HSCANARY123",
+    "encoded name in lower case": "a=1&api%5fkey=HSCANARY123",
+    "encoded first letter": "?%70%61ssword=HSCANARY123",
+    "name encoded twice": "?pass%2577ord%253DHSCANARY123",
+    "encoded brackets": "user%5Bpassword%5D=HSCANARY123",
+    "encoded nested query": "next=%2Fx%3Fa%3D1%26t%6Fken%3DHSCANARY123",
+    "encoded cookie name": "co%6Fkie: a=HSCANARY1; b=HSCANARY2",
+    "prefix of an exempt name": "password.ssid=HSCANARY123",
+    "exception name as a parameter": "a=1&TokenError=HSCANARY123",
+    "exception name in json": json.dumps({"TokenError": "HSCANARY123"}),
     "partly registered": "password=HSCANARYknownHSCANARYunknown",
 }
 LEAK = re.compile("HSCANARY|SFNDQU5BUl|48534341", re.IGNORECASE)
@@ -237,6 +254,12 @@ def test_a_second_pass_changes_nothing(redactor: Redactor, text: str) -> None:
         "ssh_key_passphrase",
         "private_key",
         "passwordError",
+        "TokenError",
+        "SessionExpired",
+        "password.ssid",
+        "token.ping_ms",
+        "pass%77ord",
+        "api%5fkey",
     ],
 )
 def test_secret_names(name: str) -> None:
@@ -245,7 +268,7 @@ def test_secret_names(name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["ping_ms", "ssid", "mesh.pin_mode", "secret.changed", "host", "SessionExpired"]
+    "name", ["ping_ms", "ssid", "mesh.pin_mode", "secret.changed", "host", "ping%5Fms"]
 )
 def test_names_that_only_look_secret(name: str) -> None:
     assert not is_secret_name(name)
@@ -283,6 +306,8 @@ def test_a_registered_number_is_found_in_a_number() -> None:
         "http://router.test:80/a?form=login&x=1",
         "token: None, password=null",
         "SessionExpired: log in again",
+        "adapter failed: homesentinel.adapters.SessionExpired: log in again",
+        "https://router.test/?n%61me=a%20b&x=%41",
         "secret is missing: router/password",
         "['password', 'name']",
         "Basic settings",
@@ -352,6 +377,13 @@ LONG = [
     "Basic aaaa",
     "a.",
     "A.A",
+    "%70",
+    "%2570",
+    "%25",
+    "a%70",
+    "token=Bearer ",
+    "Bearer Bearer ",
+    "token=Digest ",
     "<Cookie ",
     "('a', '",
     "[REDACTED",
@@ -396,6 +428,31 @@ def test_escaped_forms_in_exceptions_and_nested_json(redactor: Redactor) -> None
             str(KeyError(json.dumps({"a": secret}))),
         ):
             assert not LEAK.search(redactor.text(text)), text
+
+
+CONFIRMATION = "cnf_" + "A-b_" * 10 + "abc"
+
+
+@pytest.mark.parametrize("sink", ["log", "error_message"])
+def test_confirmation_ids_are_not_logged(sink: str) -> None:
+    for value in (
+        CONFIRMATION,
+        f"confirm {CONFIRMATION}.",
+        f"next%3D{CONFIRMATION}",
+        "confirmation_id=A-b_other",
+        "confirmation%5Fid=A-b_other",
+        {"confirmation_id": "A-b_other", "x": [CONFIRMATION]},
+        RuntimeError(f"confirmation_id={CONFIRMATION}"),
+    ):
+        shown = str(SINKS[sink](Redactor(), value))
+        assert "A-b_" not in shown
+        assert "[REDACTED]" in shown
+
+
+@pytest.mark.parametrize("sink", ["api_response", "cli_output"])
+def test_prepare_can_still_deliver_a_confirmation_id(sink: str) -> None:
+    for value in ({"confirmation_id": CONFIRMATION}, f"confirmation_id: {CONFIRMATION}"):
+        assert SINKS[sink](Redactor(), value) == value
 
 
 def test_repr_shows_no_value(redactor: Redactor) -> None:

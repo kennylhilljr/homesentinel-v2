@@ -16,6 +16,7 @@ import pytest
 from homesentinel.runtime.logging import (
     MAX_BYTES,
     PrivateRotatingFileHandler,
+    RedactionFilter,
     configure_logging,
     correlate,
     correlation_id,
@@ -216,16 +217,113 @@ def test_wrong_arguments_are_logged_and_redacted(
     assert capsys.readouterr().err == ""
 
 
-def test_other_handlers_see_the_original_record(path: Path) -> None:
+def test_existing_handlers_are_detached(tmp_path: Path, redactor: Redactor) -> None:
+    """They would get the records before redaction."""
     seen: list[logging.LogRecord] = []
     other = logging.Handler()
     other.emit = seen.append  # type: ignore[method-assign]
-    logging.getLogger().addHandler(other)
-    try:
-        log.info("a %s", "b")
-    finally:
-        logging.getLogger().removeHandler(other)
-    assert seen[0].args == ("b",)
+    closed = logging.getLogger("thirdparty.closed")
+    closed.propagate = False
+    for logger in (logging.getLogger(), closed):
+        logger.addHandler(other)
+    path = tmp_path / "homesentinel.log"
+    configure_logging(path, redactor)
+    log.info("a %s", CANARY)
+    closed.warning("b %s", CANARY)
+    assert seen == []
+    assert [line["msg"][0] for line in lines(path)] == ["a", "b"]
+
+
+def test_the_filter_leaves_the_original_record_alone(redactor: Redactor) -> None:
+    record = log.makeRecord("a", logging.INFO, "f", 1, "%s", (CANARY,), None)
+    clean = RedactionFilter(redactor).filter(record)
+    assert (record.name, record.msg, record.args) == ("a", "%s", (CANARY,))
+    assert (clean.msg, clean.args) == ("[REDACTED:router/password]", None)
+
+
+EXISTING_HANDLERS = """
+import logging, sys
+from pathlib import Path
+from homesentinel.runtime.logging import configure_logging, install_exception_hooks
+from homesentinel.secrets.redact import Redactor
+
+when, path, canary = sys.argv[1:]
+closed = logging.getLogger("uvicorn")
+closed.propagate = False
+closed.addHandler(logging.StreamHandler())
+logging.basicConfig()
+redactor = Redactor()
+redactor.register("router/password", canary)
+configure_logging(Path(path), redactor)
+install_exception_hooks(redactor)
+if when == "after":
+    logging.getLogger().addHandler(logging.StreamHandler())
+else:
+    logging.getLogger("x").error("failed: %s", canary)
+    closed.error("failed: %s", canary)
+raise RuntimeError(canary)
+"""
+
+
+@pytest.mark.at("AT-PLAT-55")
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_an_existing_stderr_handler_prints_no_secret(tmp_path: Path, when: str) -> None:
+    """A handler added after the configuration still gets no uncaught exception."""
+    path = tmp_path / "homesentinel.log"
+    done = subprocess.run(
+        [sys.executable, "-c", EXISTING_HANDLERS, when, str(path), CANARY],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.stderr == (
+        "homesentinel: uncaught RuntimeError in the main thread: [REDACTED:router/password]\n"
+    )
+    assert len(lines(path)) == (3 if when == "before" else 1)
+
+
+@pytest.mark.at("AT-PLAT-55")
+def test_confirmation_ids_are_never_written(
+    path: Path, redactor: Redactor, capsys: pytest.CaptureFixture[str]
+) -> None:
+    set_level("debug")
+    secret = "A" * 43
+    log.info("confirmation_id=%s", f"cnf_{secret}")
+    log.info("prepared cnf_%s", secret)
+    log.info("%s", {"confirmation_id": secret}, extra={"principal": f"cnf_{secret}"})
+    install_exception_hooks(redactor)
+    error = RuntimeError(f"confirmation_id={secret} cnf_{secret}")
+    sys.excepthook(RuntimeError, error, None)
+    printed = capsys.readouterr().err
+    assert "uncaught RuntimeError" in printed
+    assert secret not in printed + path.read_text()
+    assert len(lines(path)) == 4
+
+
+@pytest.mark.at("AT-PLAT-55")
+def test_names_of_loggers_levels_and_errors_are_redacted(
+    path: Path, redactor: Redactor, capsys: pytest.CaptureFixture[str]
+) -> None:
+    redactor.register("deco/password", "HSCANARYname")
+    kind = type("HSCANARYname", (Exception,), {})
+    for name in ("homesentinel.HSCANARYname.client", "HSCANARYname"):
+        logging.getLogger(name).warning("failed", exc_info=kind("x"))
+    install_exception_hooks(redactor)
+    sys.excepthook(kind, kind("x"), None)
+    assert "HSCANARYname" not in path.read_text() + capsys.readouterr().err
+    first, second, _ = lines(path)
+    assert first["logger"] == "homesentinel.[REDACTED:deco/password].client"
+    assert first["component"] == second["component"] == "[REDACTED:deco/password]"
+
+
+@pytest.mark.at("AT-PLAT-76")
+def test_at_plat_76_nested_numbers_that_json_does_not_have(path: Path) -> None:
+    nan, infinity = float("nan"), float("inf")
+    log.info("a", extra={"principal": {"metric": nan, "all": [1.5, (-infinity, {"x": infinity})]}})
+    log.info("b", extra={"job": {nan: 1}, "duration_ms": infinity})
+    first, second = lines(path)
+    assert first["principal"] == {"metric": "nan", "all": [1.5, ["-inf", {"x": "inf"}]]}
+    assert (second["job"], second["duration_ms"]) == ({"nan": 1}, "inf")
 
 
 def test_a_failed_write_does_not_print_the_record(
@@ -255,15 +353,13 @@ def test_http_libraries_do_not_log_requests(path: Path) -> None:
 
 
 @pytest.mark.at("AT-PLAT-16")
-@pytest.mark.parametrize("as_exception", [False, True])
-def test_at_plat_16_an_error_body_is_logged_as_code_and_summary(
-    path: Path, redactor: Redactor, as_exception: bool
+def test_at_plat_16_an_adapter_error_is_logged_as_code_and_summary(
+    path: Path, redactor: Redactor
 ) -> None:
     set_level("debug")
     for padding in (0, 150, 280, 290, 299):
-        body = "x" * padding + f" {CANARY} password={CANARY} token=HSother " + "body " * 5000
-        message = ValueError(body) if as_exception else body.encode()
-        log_adapter_error(log, redactor, "protocol_error", message, integration="router")
+        summary = "x" * padding + f" {CANARY} password={CANARY} token=HSother " + "word " * 5000
+        log_adapter_error(log, redactor, "protocol_error", summary, integration="router")
     parsed = lines(path)
     assert len(parsed) == 5
     assert "HSother" not in path.read_text()
@@ -272,6 +368,36 @@ def test_at_plat_16_an_error_body_is_logged_as_code_and_summary(
         assert (line["code"], line["integration"]) == ("protocol_error", "router")
         assert line["level"] == "warning"
         assert len(line["msg"]) <= 300
+
+
+BODY = json.dumps({"error": "denied", "account": "HSsentinel", "device": "HSsentinel", "x": CANARY})
+
+
+@pytest.mark.at("AT-PLAT-16")
+@pytest.mark.parametrize("body", [BODY, f"plain HSsentinel {CANARY}\n", BODY + "HSsentinel" * 5000])
+def test_at_plat_16_no_part_of_an_error_body_is_logged(
+    path: Path, redactor: Redactor, body: str
+) -> None:
+    def fail(summary: Any, body: str | bytes | None = None) -> None:
+        log_adapter_error(log, redactor, "denied", summary, integration="router", body=body)
+
+    fail("the router answered 403", body)
+    fail("the router answered 403", body.encode())
+    # Mistakes of the caller.
+    fail(f"answer: {body}", body)
+    fail(f"answer: {body!r}", body)
+    fail(body.encode())
+    fail(ValueError(body))
+    fail(json.loads(BODY))
+    if body.startswith("{"):
+        fail(body)
+    assert "HSsentinel" not in path.read_text()
+    first, *others = lines(path)
+    assert first["msg"] == (
+        f"response body of {len(body)} bytes not logged: the router answered 403"
+    )
+    assert first["code"] == "denied"
+    assert all("adapter call failed" in line["msg"] for line in others[1:])
 
 
 UNCAUGHT = """

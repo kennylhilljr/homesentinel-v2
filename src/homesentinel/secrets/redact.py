@@ -15,6 +15,9 @@ from threading import Lock
 from types import MappingProxyType
 from urllib.parse import quote, unquote
 
+type NameRule = Callable[[str], bool]
+"""Tells whether the value under a name must go."""
+
 REDACTED = "[REDACTED]"
 MAX_ERROR_LENGTH = 300
 
@@ -27,7 +30,8 @@ _SECRET_NAME = re.compile(
     "|pin|hmac|signature|api[_-]?key|private[_-]?key",
     re.IGNORECASE,
 )
-# Names of the spec that the list matches by accident. Their values still pass the other steps.
+# Complete names of the spec that the list matches by accident. Their values still pass the other
+# steps.
 _NOT_SECRET = frozenset(
     {
         "ping",
@@ -40,20 +44,32 @@ _NOT_SECRET = frozenset(
         "pin_match",
         "pin_max_attempts",
         "pin_lockout_s",
+        "mesh.pin_mode",
+        "mesh.pin_match",
+        "auth.pin_max_attempts",
+        "auth.pin_lockout_s",
         "secret.changed",
         "system.stopping",
     }
 )
+# Confirmation ids are never logged (spec 8.9), but the prepare API and the CLI must deliver them.
+_CONFIRMATION_NAME = re.compile("confirmation[_-]?id", re.IGNORECASE)
+_CONFIRMATION_ID = re.compile(r"cnf_[A-Za-z0-9_-]++")
 # "SessionExpired: reason" in an exception text is a class name and its message.
 _EXCEPTION_NAME = re.compile(r"(?:\w+\.)*[A-Z]\w*(?:Error|Exception|Expired)")
 _WHOLE_LINE_NAME = re.compile("cookie|authorization", re.IGNORECASE)
 _COOKIE_ATTRIBUTES = {"domain", "expires", "max-age", "path", "priority", "samesite", "version"}
 
 # A name and what separates it from its value: `a=`, `"a": `, `\"a\": `, `u[a]=`, `a%3D`, or the
-# comma in `('a', 'value')`, which is how lists of header pairs print.
+# comma in `('a', 'value')`, which is how lists of header pairs print. A query string may write
+# any character of a name as a percent escape, itself perhaps encoded again. A name with escapes
+# and no separator matches too, without a group, so that no part of it is searched again.
+_ESCAPED_LETTER = r"%(?:25){0,3}+(?:2[DdEe]|3[0-9]|[46][1-9A-Fa-f]|[57][0-9Aa]|5[Ff])"
 _KEY = re.compile(
-    r"""(?<![\w.-])(?P<name>[\w.-]++)"""
-    r"""(?:[\\"'\]]{0,8}+[ \t]{0,8}+(?:[:=]=?>?|%3[AaDd])[ \t]*+|(?P<pair>["'],[ ]?)(?=b?["']))"""
+    rf"""(?<![\w.-])(?:(?P<name>(?:[\w.-]++|{_ESCAPED_LETTER})++)"""
+    r"""(?:(?P<separator>(?:%(?:25){0,3}+5[Dd])?+[\\"'\]]{0,8}+[ \t]{0,8}+"""
+    r"""(?:[:=]=?>?|%(?:25){0,3}+3[AaDd])[ \t]*+)|(?P<pair>["'],[ ]?)(?=b?["']))"""
+    rf"""|[\w.-]*+{_ESCAPED_LETTER}(?:[\w.-]++|{_ESCAPED_LETTER})*+)"""
 )
 _PAIR_START = re.compile(r"""\(b?["']\Z""")
 _QUOTED = re.compile(
@@ -63,6 +79,9 @@ _ESCAPED_QUOTED = re.compile(
     r"""b?(?P<slashes>\\{1,16}+)(?P<quote>["'])(?P<body>.*?)(?:(?<!\\)(?P=slashes)(?P=quote)|\Z)""",
     re.DOTALL,
 )
+# The word before a credential, which must not pass for the whole value. A digest has many parts.
+_SCHEME = re.compile(r"(?:(?:bearer|basic|negotiate|ntlm|token)[ \t]++)++", re.IGNORECASE)
+_DIGEST = re.compile(r"digest[ \t][^\r\n]*+", re.IGNORECASE)
 _NO_VALUE = re.compile(r"""(?:None|null|[Tt]rue|[Ff]alse)(?=[\s,;&)}\]"']|\Z)""")
 _UNQUOTED = re.compile(r"""[^\s&"']*+""")
 _LINE = re.compile(r"[^\r\n]*+")
@@ -87,14 +106,21 @@ _SHAPES = (
 
 def is_secret_name(name: str) -> bool:
     """Tell whether the value under this key, parameter or header is a secret by its name."""
-    if not _SECRET_NAME.search(name):
-        return False
-    lowered = name.lower()
-    return not (
-        lowered in _NOT_SECRET
-        or lowered.rpartition(".")[2] in _NOT_SECRET
-        or _EXCEPTION_NAME.fullmatch(name)
-    )
+    name = _decoded(name)
+    return bool(_SECRET_NAME.search(name)) and name.lower() not in _NOT_SECRET
+
+
+def _is_unloggable_name(name: str) -> bool:
+    return is_secret_name(name) or bool(_CONFIRMATION_NAME.search(_decoded(name)))
+
+
+def _decoded(name: str) -> str:
+    """Undo percent encoding, which can be applied more than once."""
+    for _ in range(4):
+        if "%" not in name:
+            break
+        name = unquote(name)
+    return name
 
 
 @dataclass(frozen=True)
@@ -127,7 +153,8 @@ class Redactor:
     it can still turn up in an old message.
 
     There is one method for each type of sink, listed in ``SINKS``. All of them accept any value
-    and return JSON-like data; an object of another type becomes its redacted text.
+    and return JSON-like data; an object of another type becomes its redacted text. ``log`` and
+    ``error_message`` also remove confirmation ids.
     """
 
     def __init__(self) -> None:
@@ -152,7 +179,7 @@ class Redactor:
     # The sinks.
 
     def log(self, value: object) -> object:
-        return self.redact(value)
+        return self._data(value, (), _is_unloggable_name)
 
     def event(self, value: object) -> object:
         return self.redact(value)
@@ -175,7 +202,7 @@ class Redactor:
     def error_message(self, value: object) -> str:
         """Return a summary of an error or an upstream body, at most 300 characters long."""
         # Data first, while its keys are known and its text is not yet escaped by a repr.
-        text = self._text(self.redact(value))
+        text = self._text(self.log(value), _is_unloggable_name)
         if len(text) <= MAX_ERROR_LENGTH:
             return text
         # Not through a marker: half of one would be redacted again, and grow, at the next sink.
@@ -188,10 +215,13 @@ class Redactor:
 
     def redact(self, value: object) -> object:
         """Return a redacted copy of nested data."""
-        return self._data(value, ())
+        return self._data(value, (), is_secret_name)
 
     def text(self, text: str) -> str:
         """Return the text without registered values, values of secret names and known shapes."""
+        return self._clean(text, is_secret_name)
+
+    def _clean(self, text: str, secret: NameRule) -> str:
         registry = self._registry
 
         def registered(match: re.Match[str]) -> str:
@@ -207,12 +237,14 @@ class Redactor:
         if found := [re.escape(form) for form in registry.forms if form in text]:
             text = re.sub("|".join([registry.marker, *found]), registered, text)
         text = _PRIVATE_KEY.sub(REDACTED, text)
-        text = "".join(_scrub_keys(text, registry.marked))
+        text = "".join(_scrub_keys(text, registry.marked, secret))
         for shape in _SHAPES:
             text = shape.sub(shaped, text)
+        if secret is _is_unloggable_name:
+            text = _CONFIRMATION_ID.sub(REDACTED, text)
         return text
 
-    def _data(self, value: object, parents: tuple[int, ...]) -> object:
+    def _data(self, value: object, parents: tuple[int, ...], secret: NameRule) -> object:
         if value is None or isinstance(value, bool):
             return value
         if isinstance(value, int | float):
@@ -220,38 +252,42 @@ class Redactor:
                 shown = str(value)
             except ValueError:  # too many digits, which would fail again in the sink
                 return _without_text(value)
-            clean = self.text(shown)
+            clean = self._clean(shown, secret)
             return value if clean == shown else clean
         if not isinstance(value, Mapping | list | tuple | AbstractSet):
-            return self.text(_to_text(value))
+            return self._text(value, secret)
         if id(value) in parents or len(parents) >= _MAX_DEPTH:
             return REDACTED
         parents = (*parents, id(value))
         if isinstance(value, Mapping):
             return {
-                self._name(name): self._named(_to_text(name), item, parents)
+                self._name(name, secret): self._named(_to_text(name), item, parents, secret)
                 for name, item in value.items()
             }
         if isinstance(value, tuple):
             # Headers often come as pairs.
             if len(value) == 2 and isinstance(value[0], str | bytes):
                 name = _to_text(value[0])
-                return (self.text(name), self._named(name, value[1], parents))
-            return tuple(self._data(item, parents) for item in value)
-        return [self._data(item, parents) for item in value]
+                return (self._clean(name, secret), self._named(name, value[1], parents, secret))
+            return tuple(self._data(item, parents, secret) for item in value)
+        return [self._data(item, parents, secret) for item in value]
 
-    def _name(self, name: object) -> object:
-        return self._data(name, ()) if name is None or isinstance(name, int) else self._text(name)
+    def _name(self, name: object, secret: NameRule) -> object:
+        if name is None or isinstance(name, int):
+            return self._data(name, (), secret)
+        return self._text(name, secret)
 
-    def _text(self, value: object) -> str:
-        return self.text(_to_text(value))
+    def _text(self, value: object, secret: NameRule) -> str:
+        return self._clean(_to_text(value), secret)
 
-    def _named(self, name: str, value: object, parents: tuple[int, ...]) -> object:
+    def _named(
+        self, name: str, value: object, parents: tuple[int, ...], secret: NameRule
+    ) -> object:
         """Redact a value that stands under a name."""
-        if value is None or isinstance(value, bool) or not is_secret_name(name):
-            return self._data(value, parents)
+        if value is None or isinstance(value, bool) or not secret(name):
+            return self._data(value, parents, secret)
         if isinstance(value, str | bytes | bytearray):
-            clean = self._text(value)
+            clean = self._text(value, secret)
             if not clean or self._registry.marked.fullmatch(clean):
                 return clean  # which says more than the plain marker
         return REDACTED
@@ -324,13 +360,13 @@ def _forms(value: str) -> set[str]:
     return forms | escaped
 
 
-def _scrub_keys(text: str, marked: re.Pattern[str]) -> Iterator[str]:
+def _scrub_keys(text: str, marked: re.Pattern[str], secret: NameRule) -> Iterator[str]:
     """Yield the text in pieces, with the value of each secret name replaced."""
     done = 0
     position = 0
     while match := _KEY.search(text, position):
         position = match.end()
-        if not is_secret_name(match["name"]):
+        if not match["name"] or not secret(match["name"]) or _starts_exception(text, match):
             continue
         if match["pair"] and not _PAIR_START.search(
             text[max(0, match.start() - 3) : match.start()]
@@ -346,6 +382,16 @@ def _scrub_keys(text: str, marked: re.Pattern[str]) -> Iterator[str]:
     yield text[done:]
 
 
+def _starts_exception(text: str, match: re.Match[str]) -> bool:
+    """Tell whether this is an exception class in front of its message, not a key."""
+    before = text[max(0, match.start() - 1) : match.start()]
+    return (
+        match["separator"] == ": "
+        and (not before or before.isspace())
+        and _EXCEPTION_NAME.fullmatch(match["name"]) is not None
+    )
+
+
 def _value_span(text: str, position: int, name: str, marked: re.Pattern[str]) -> tuple[int, int]:
     """Return where the value that starts here begins and ends, without its quotes."""
     if _NO_VALUE.match(text, position):
@@ -354,8 +400,13 @@ def _value_span(text: str, position: int, name: str, marked: re.Pattern[str]) ->
         return quoted.span(quoted.lastgroup or 0)
     if escaped := _ESCAPED_QUOTED.match(text, position):
         return escaped.span("body")
-    if _WHOLE_LINE_NAME.search(name):
+    if _WHOLE_LINE_NAME.search(_decoded(name)):
         value = _LINE.match(text, position)
+    elif digest := _DIGEST.match(text, position):
+        return digest.span()
+    elif scheme := _SCHEME.match(text, position):
+        start, end = _value_span(text, scheme.end(), name, marked)
+        return position, end if end > start else position
     elif text[position : position + 1] in tuple("[{(") and not marked.match(text, position):
         return position, _closing_bracket(text, position)
     else:

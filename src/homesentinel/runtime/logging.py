@@ -87,6 +87,8 @@ class RedactionFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> logging.LogRecord:
         clean = copy.copy(record)
+        clean.name = self._text(record.name)
+        clean.levelname = self._text(record.levelname)
         clean.msg = self._message(record)
         clean.args = None
         clean.exc_info = clean.exc_text = clean.stack_info = None
@@ -101,7 +103,7 @@ class RedactionFilter(logging.Filter):
             setattr(clean, name, None)
         error = record.exc_info[1] if record.exc_info else None
         if error is not None:
-            clean.error_type = type(error).__name__
+            clean.error_type = self._text(type(error).__name__)
             clean.error = self._redactor.error_message(error)
         if _debugging():
             if error is not None and record.exc_info:
@@ -149,10 +151,19 @@ class JsonFormatter(logging.Formatter):
         for field in (*EXTRA_FIELDS, *_ERROR_FIELDS):
             value = getattr(record, field, None)
             if value is not None:
-                # JSON has no NaN or infinity.
-                finite = not isinstance(value, float) or math.isfinite(value)
-                line[field] = value if finite else str(value)
-        return json.dumps(line, separators=(",", ":"), default=str)
+                line[field] = _finite(value)
+        return json.dumps(line, separators=(",", ":"), default=str, allow_nan=False)
+
+
+def _finite(value: object) -> object:
+    """Replace NaN and infinity by text at any depth, because JSON has neither."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {_finite(key): _finite(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_finite(item) for item in value]
+    return value
 
 
 def _component(logger: str) -> str:
@@ -181,14 +192,23 @@ class PrivateRotatingFileHandler(RotatingFileHandler):
 
 
 def configure_logging(path: Path, redactor: Redactor, level: Level = "info") -> logging.Handler:
-    """Send every logger of the process to one JSON file. A second call replaces the first."""
+    """Send every logger of the process to one JSON file. A second call replaces the first.
+
+    Handlers that exist already, on any logger, are detached, because they would get the records
+    before redaction. Nothing may add an output handler later: uvicorn, for example, must run
+    with ``log_config=None``.
+    """
     handler = PrivateRotatingFileHandler(path)
     handler.addFilter(RedactionFilter(redactor))
     handler.setFormatter(JsonFormatter())
     root = logging.getLogger()
-    for old in _own_handlers():
-        root.removeHandler(old)
-        old.close()
+    others = [item for item in root.manager.loggerDict.values() if isinstance(item, logging.Logger)]
+    for logger in (root, *others):
+        for old in logger.handlers[:]:
+            logger.removeHandler(old)
+            if isinstance(old, PrivateRotatingFileHandler):
+                old.close()  # any other one belongs to whoever made it
+        logger.propagate = True
     root.addHandler(handler)
     for name in _QUIET_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
@@ -210,17 +230,35 @@ def log_adapter_error(
     logger: logging.Logger,
     redactor: Redactor,
     code: str,
-    message: object,
+    summary: str,
     *,
     integration: str,
+    body: str | bytes | None = None,
     level: int = logging.WARNING,
 ) -> None:
-    """Log a failure of an adapter as its code and a summary of at most 300 characters.
+    """Log a failure of an adapter as its code and a redacted summary of at most 300 characters.
 
-    ``message`` can be an exception or an upstream body. It is never logged in full.
+    ``summary`` is a sentence that the adapter wrote, without any part of the response in it. The
+    upstream answer goes in ``body``, of which only the size is logged. A summary that is itself
+    a body, or repeats the whole body, is not logged either.
     """
-    summary = redactor.error_message(message)
-    logger.log(level, "%s", summary, extra={"code": code, "integration": integration})
+    message = "adapter call failed"
+    if isinstance(summary, str) and not summary.lstrip().startswith(("{", "[", "<")):
+        message = summary
+    elif body is None and isinstance(summary, str | bytes):
+        body = summary
+    if body:
+        data = body.encode(errors="replace") if isinstance(body, str) else bytes(body)
+        text = data.decode(errors="backslashreplace")
+        if text in message or repr(text)[1:-1] in message:
+            message = "adapter call failed"
+        message = f"response body of {len(data)} bytes not logged: {message}"
+    logger.log(
+        level,
+        "%s",
+        redactor.error_message(message),
+        extra={"code": code, "integration": integration},
+    )
 
 
 def _print(line: str) -> None:
@@ -237,8 +275,9 @@ def install_exception_hooks(redactor: Redactor) -> None:
     """
 
     def report(where: str, error: BaseException | None, kind: type[BaseException]) -> None:
-        line = f"homesentinel: uncaught {kind.__name__} in {where}"
+        line = f"homesentinel: uncaught exception in {where}"
         try:
+            line = f"homesentinel: uncaught {redactor.log(kind.__name__)} in {where}"
             if error is not None:
                 line += f": {redactor.error_message(error)}"
                 if _debugging():
@@ -247,13 +286,21 @@ def install_exception_hooks(redactor: Redactor) -> None:
         except Exception:
             line += " (it cannot be shown)"
         _print(line)
-        if error is not None and _own_handlers():
-            with suppress(Exception):
-                logging.getLogger(__name__).critical(
-                    "uncaught exception in %s",
-                    where,
-                    exc_info=(kind, error, error.__traceback__),
-                )
+        if error is None:
+            return
+        # Straight to the log file, so that no other handler can print the original.
+        with suppress(Exception):
+            record = logging.getLogger(__name__).makeRecord(
+                __name__,
+                logging.CRITICAL,
+                __file__,
+                0,
+                "uncaught exception in %s",
+                (where,),
+                (kind, error, error.__traceback__),
+            )
+            for handler in _own_handlers():
+                handler.handle(record)
 
     def main_hook(
         kind: type[BaseException], error: BaseException, trace: TracebackType | None
