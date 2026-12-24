@@ -9,7 +9,7 @@
 | **Spec** | [Technical spec v1](../../spec/SPEC-v1.md); [Migration spec v1](../../migration/MIGRATION-SPEC-v1.md) |
 | **Parent requirements elaborated** | FR-38, FR-39, FR-40; goals G1 and G2; NFR-2, NFR-3, NFR-5 as they apply to migration |
 
-**Scope change 1 (2026-10-18).** Alarm.com and smart home control are not in v2.0. The Alarm.com credential still migrates as a dormant Keychain item with no login. The v1 name baseline becomes the starting point of name sync (parent FR-22).
+**Scope change 1 (2026-10-18).** Home security and smart home control are not in v2.0. The home security credential still migrates as a dormant Keychain item with no login. The v1 name baseline becomes the starting point of name sync (parent FR-22).
 
 **Scope change 2 (2026-12-24).** Alexa is removed, so none of its v1 data or credentials migrate; the plan lists the v1 tables and setting keys that v2 has no use for by name only. HiBoost is optional: its credential migrates and stays dormant while the integration is off, and v1's booster history is imported only when it is on, otherwise archived to a checksummed file.
 
@@ -35,11 +35,11 @@ On the Mac, v1 is installed under `~/Library/Application Support/HomeSentinel`, 
 | Booster RF history (imported only when HiBoost is on, otherwise archived) | `hiboost_history` |
 | Name sync baseline | `network_devices.deco_name` |
 | Groups | `device_groups`, `device_group_members` |
-| Alarm.com cache (not imported; archived if it has rows) | `alarm_com_devices` |
+| Home security cache (not imported; archived if it has rows) | `alarm_com_devices` |
 | Polling interval | `polling_config` |
 | Credentials (JSON, stored encrypted or as plain JSON) | `app_settings`: `deco_credentials`, `chester_credentials`, `hiboost_credentials`, `alarm_com_credentials` |
 | Environment values (for example `SECURITY_PIN`, `CHESTER_SSH_*`) | process environment, `.env` |
-| Router SSH key and pinned host key | `~/.ssh/homesentinel_chester`, `~/.ssh/homesentinel_known_hosts` |
+| Router SSH key and pinned host key | two files in `~/.ssh/` (`router.ssh_key_path`, `router.known_hosts_path`) |
 
 ### 2.2 What makes this hard
 
@@ -75,7 +75,7 @@ Cutover requires every row to be green (G1). A row is green when every listed ac
 | P-MIG-17 | Client-to-node map with the per-node fallback | Mesh | AT-MESH-03 |
 | P-MIG-18 | Local naming of mesh nodes | Mesh | AT-MESH-27 |
 | P-MIG-19 | Per-client mesh steering, if it verifies on the firmware | Mesh | AT-MESH-14, AT-MESH-15 |
-| P-MIG-20 | Mesh node reboot, per node | Mesh | AT-MESH-16, AT-MESH-39 |
+| P-MIG-20 | Mesh node reboot, per node (new in v2: v1's code has no reboot call, so the write path is unproven) | Mesh | AT-MESH-16, AT-MESH-39 |
 | P-MIG-21 | Gateway status and cellular radio metrics | [Cellular](PRD-cellular-v1.md) | AT-CELL-01, AT-CELL-02, AT-CELL-31 |
 | P-MIG-22 | DHCP static reservations | Cellular | AT-CELL-08, AT-CELL-10, AT-CELL-36; live: latest comparison report |
 | P-MIG-23 | Scheduled and on-demand speed tests with a radio snapshot | Cellular | AT-CELL-13, AT-CELL-14 |
@@ -95,7 +95,7 @@ Cutover requires every row to be green (G1). A row is green when every listed ac
 | P-MIG-37 | Every credential that v2 uses carried, each active integration authenticates | Migration | AT-MIG-14 to AT-MIG-22, AT-MIG-48; live: verification report |
 | P-MIG-38 | Router SSH key and pinned host key keep working, nothing reinstalled | Migration, Cellular | AT-MIG-20; live: verification report |
 | P-MIG-39 | Removed in scope change 2; id reserved. | none | none |
-| P-MIG-40 | Alarm.com credential, and the HiBoost credential while that integration is off, carried as dormant items with no login | Migration | AT-MIG-14, AT-MIG-35 |
+| P-MIG-40 | Home security credential, and the HiBoost credential while that integration is off, carried as dormant items with no login | Migration | AT-MIG-14, AT-MIG-35 |
 | P-MIG-41 | Deco names next to mine, now as name sync (parent FR-22) starting from the v1 baseline | [Name sync](PRD-alexa-smart-home-v1.md), Mesh | AT-ALX-30, AT-ALX-31, AT-ALX-34; live: the first check after the import reproduces the baseline |
 
 ### 2.4 v1 behaviors deliberately dropped
@@ -103,8 +103,8 @@ Cutover requires every row to be green (G1). A row is green when every listed ac
 | v1 behavior | Why | Owning PRD |
 |---|---|---|
 | The separate frontend service | the backend serves the built UI | Platform |
-| Optimize network, QoS, "IoT network" toggle, Deco rename (until a persistent path is proven), Wi-Fi writes until proven, reboot of all nodes as the only choice | no working path, or too broad | Mesh |
-| Booster controls, Alarm.com, smart home control and the features removed in scope change 2 | not in v2.0 | Cellular, this PRD |
+| Optimize network, QoS, "IoT network" toggle, Deco rename (until a persistent path is proven), Wi-Fi writes until proven | no working path; v1's Wi-Fi write exists but is unproven | Mesh |
+| Booster controls, home security, smart home control and the features removed in scope change 2 | not in v2.0 | Cellular, this PRD |
 | Server-rendered topology SVG | the UI draws the graph | Mesh, UI |
 | v1 `speed_insights` rows | different semantics; detectors backfill findings from imported history | Insights |
 | Local service tables and the restart and stop buttons | v2 has its own status model; service control is a CLI concern | Platform |
@@ -133,7 +133,7 @@ Numbering: FR-38.x is the data import, FR-39.x the credentials and verification,
 - **FR-38.9** IP history is a list of `{ip, seen_at}` objects and becomes intervals. Parsing is tolerant: an entry or a field that cannot be parsed goes to the issue log with its reason and is never dropped silently.
 - **FR-38.10** Events and alerts follow the [events PRD](PRD-events-alerts-v1.md) mapping. Imported alerts are history: a dismissed v1 alert arrives dismissed and every other one arrives resolved, so none is open in v2. Imported items never notify me, never reach a live stream and never count as fresh data for detectors or alert rules. *AC: AT-EVT-30 holds, zero imported alerts are open, and a connected stream client receives nothing during the import.*
 - **FR-38.11** All speed tests (with carrier aggregation columns and a linked radio record) are imported and follow the cellular retention policy (FR-20.15); the first retention run after an import is a dry run (FR-34.4). v1's booster history is imported into the HiBoost table only when `integrations.hiboost.enabled` is `true` (FR-20.23). Otherwise every import writes it to a compressed archive file in the v2 data folder, and the report records the row count and the file's checksum. *AC: AT-MIG-34 (off), AT-CELL-51 (on).*
-- **FR-38.12** Groups and their members are carried, even when the tables are empty. The Alarm.com cache has no v2 table; the report lists its count, and any rows found are archived like the booster history. Tables of features removed in scope change 2 are not read beyond their names and row counts, which the report lists as not imported.
+- **FR-38.12** Groups and their members are carried, even when the tables are empty. The home security cache has no v2 table; the report lists its count, and any rows found are archived like the booster history. Tables of features removed in scope change 2 are not read beyond their names and row counts, which the report lists as not imported.
 - **FR-38.13** v1 settings that mean something in v2 are carried: polling interval, subnet, router address and ports, home latency threshold, speed test interval, and the HiBoost poll interval when HiBoost is on. Settings that belong in the settings file are written as a proposed file that I review; a settings file I already have is never overwritten.
 - **FR-38.14** `speed_insights` and the local service tables are not migrated; the report lists them with their row counts and the reason.
 - **FR-38.15** The verification report balances for every table (source rows equal imported plus merged plus skipped plus rejected) and gives the named device count, checksums of names and notes, and the time range of each series.
@@ -152,9 +152,9 @@ Numbering: FR-38.x is the data import, FR-39.x the credentials and verification,
 - **FR-39.5** The router SSH key and pinned host-key file are used where they are; nothing is installed on the router, and v1 keeps using them. *AC: one key login with the pinned host key succeeds and both files are unchanged.*
 - **FR-39.6** Re-running the credential step updates only items whose v1 value changed and never overwrites a value I set in v2. Cutover runs it once more so that a credential changed in v1 during the parallel run is current.
 - **FR-39.7** v1's security PIN, if set and if it meets the platform rule (at least 6 digits, FR-28.8), becomes the v2 PIN hash. Otherwise security actions stay disabled until I set a PIN, which is a new local setting, not re-entry.
-- **FR-39.8** After migration, each active integration proves it can authenticate within its budget: router SSH (and JSON-RPC when a read uses it), and Deco with the single supervised verification login at a time I choose (FR-16.12). Dormant items (Alarm.com, and HiBoost while it is off) get no login at all. If HiBoost is on, its first login happens once cutover has stopped v1 and switched v2 to primary mode, so v1 and v2 never poll the account together (FR-20.19). *AC: in the harness each fake sees exactly the stated calls.*
+- **FR-39.8** After migration, each active integration proves it can authenticate within its budget: router SSH (and JSON-RPC when a read uses it), and Deco with the single supervised verification login at a time I choose (FR-16.12). Dormant items (home security, and HiBoost while it is off) get no login at all. If HiBoost is on, its first login happens once cutover has stopped v1 and switched v2 to primary mode, so v1 and v2 never poll the account together (FR-20.19). *AC: in the harness each fake sees exactly the stated calls.*
 - **FR-39.9** The whole path from plan to cutover asks me for no password, cookie, token or key. *AC: a harness run from plan to cutover completes with an answer file holding only the confirmations listed in section 1.*
-- **FR-39.10** The Alarm.com credential, and the HiBoost credential while `integrations.hiboost.enabled` is `false`, move into the Keychain as dormant items (status `migrated (dormant)`), listed with their metadata and read by nothing. Turning HiBoost on later uses the migrated credential without re-entry. *AC: AT-MIG-35.*
+- **FR-39.10** The home security credential, and the HiBoost credential while `integrations.hiboost.enabled` is `false`, move into the Keychain as dormant items (status `migrated (dormant)`), listed with their metadata and read by nothing. Turning HiBoost on later uses the migrated credential without re-entry. *AC: AT-MIG-35.*
 - **FR-39.11** If v1 has a separate router SSH password (`CHESTER_SSH_PASSWORD` set; v1 then uses it instead of the router password for SSH), it moves to its own Keychain item, used only by the cellular key reinstall action; otherwise that action uses the router password. *AC: AT-MIG-37.*
 
 ### 3.4 Parallel run (FR-40)
@@ -258,14 +258,14 @@ This component is the migration. Each sibling's section 7 states what it needs c
 | AT-MIG-11 | Given an import killed after an arbitrary batch, when re-run, then the result equals a clean run with no duplicate rows. |
 | AT-MIG-12 | Given an import run twice on one snapshot, when compared, then the second adds zero rows and its report matches apart from run IDs and times. |
 | AT-MIG-13 | Given a v1 database with a recorded migration newer than 019, when the plan runs, then it stops with a schema finding; given one at 019, then the schema check passes. |
-| AT-MIG-14 | Given canaries in every credential source, when the credential step runs, then every mapped Keychain item exists with the canary's fingerprint and status `migrated`, or `migrated (dormant)` for Alarm.com and for HiBoost while it is off. |
+| AT-MIG-14 | Given canaries in every credential source, when the credential step runs, then every mapped Keychain item exists with the canary's fingerprint and status `migrated`, or `migrated (dormant)` for home security and for HiBoost while it is off. |
 | AT-MIG-15 | Given different canaries for one value in the v1 environment and the database, when migrated, then the environment's is carried; a `.env`-only value is carried and marked `dotenv`. |
 | AT-MIG-16 | Given credential rows stored encrypted and one stored as plain JSON, when migrated with the right key, then all are carried; with a wrong key, the step stops before writing any item. |
 | AT-MIG-17 | Given a completed credential step, when re-run unchanged, then every item is `unchanged`; after one v1 value changes, only that item updates; an item I set in v2 is `kept (set in v2)`. |
 | AT-MIG-18 | Given planted canaries and a full plan, snapshot, import, credential and verify run, when every output, report, log, snapshot, database and WAL is scanned as bytes, then no canary or derived form appears. |
 | AT-MIG-19 | Given a 6-digit v1 PIN, when migrated, then only a PIN hash that verifies it is stored; given a 4-digit PIN, then nothing is stored and the report says why. |
 | AT-MIG-20 | Given the router fake with the pinned host key, when verification runs, then one key login succeeds (plus one JSON-RPC login only when a read is on JSON-RPC) and both key files are unchanged. |
-| AT-MIG-21 | Given verification with fakes and HiBoost off, when it runs, then the router sees its stated logins, and Deco, HiBoost and Alarm.com see nothing. |
+| AT-MIG-21 | Given verification with fakes and HiBoost off, when it runs, then the router sees its stated logins, and Deco, HiBoost and home security see nothing. |
 | AT-MIG-22 | Given the supervised Deco check, when I run it, then the fake sees one login and no write and the adapter is off afterwards; it refuses if a Deco login happened in the last hour or v1's log shows a lockout. |
 | AT-MIG-23 | Given parallel-run mode for 24 simulated hours, when fakes count calls, then Deco and HiBoost (enabled) get none, presence cycles are no more frequent than v1's interval, and no write reaches any fake. |
 | AT-MIG-24 | Given one device only in v2, one v1-online MAC absent in v2 beyond the window, and one v1 reservation missing on the router, when the comparison runs, then all three are listed and presence parity is red. |
@@ -279,7 +279,7 @@ This component is the migration. Each sibling's section 7 states what it needs c
 | AT-MIG-32 | Given retirement before the stable period, when it runs, then it refuses; after it, the plists are archived, the archive opens read-only with zero credential rows, and each removal asked me first. |
 | AT-MIG-33 | Given the harness from plan to cutover, when the only inputs are the confirmations of section 1, then it completes with no prompt for a password, cookie, token or key. |
 | AT-MIG-34 | Given HiBoost off and the full scenario's booster history, when the import runs twice, then one archive file holds every row, its row count and checksum are in the report, the gzip read-back matches both, and no v2 table holds booster data. |
-| AT-MIG-35 | Given HiBoost off and canaries in the HiBoost and Alarm.com credentials, when the credential and verify steps run, then both items exist with status `migrated (dormant)` and the HiBoost and Alarm.com fakes record zero calls. |
+| AT-MIG-35 | Given HiBoost off and canaries in the HiBoost and home security credentials, when the credential and verify steps run, then both items exist with status `migrated (dormant)` and the HiBoost and home security fakes record zero calls. |
 | AT-MIG-36 | Given a completed cutover, when rollback, cutover, the rehearsal or the Deco check is run without the PIN, or during a PIN lockout, then it refuses before any step and names the PIN rule. |
 | AT-MIG-37 | Given `CHESTER_SSH_PASSWORD` set in the v1 environment, when credentials migrate, then `router/ssh_password` exists with its canary's fingerprint and the key reinstall handler uses it; given it unset, then the item is absent and the handler uses `router/password`. |
 | AT-MIG-38 | Given tables whose naive timestamps match zoned values written in the same minute under UTC, and one table that fits neither UTC nor local time, when the plan runs, then it reports UTC per table and stops with a finding for the misfit table unless I pass a naive-time choice. |

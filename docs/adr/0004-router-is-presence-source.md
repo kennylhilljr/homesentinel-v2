@@ -5,7 +5,7 @@
 
 ## Context
 
-Presence can be read from ARP scans on the Mac, DHCP lease files, Deco client lists, or the gateway router's neighbor table and DHCP leases over SSH. v1 uses the router, because it is the most complete and least noisy of these sources.
+Presence can be read from ARP scans on the Mac, DHCP lease files, Deco client lists, or the gateway router's neighbor table and DHCP leases over SSH. v1 uses the router as its main source, because it is the most complete and least noisy of these, but it also marks a device online when only the Deco data shows it.
 
 ## Decision
 

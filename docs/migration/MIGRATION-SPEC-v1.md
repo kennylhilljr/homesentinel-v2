@@ -10,7 +10,7 @@
 
 This spec defines the `hs migrate` command group, the `homesentinel.migration` package, the migration-owned tables and files, and the mapping of every v1 table, credential field and environment variable to its v2 destination. All other names (tables, Keychain items, settings keys, events, paths, exit codes) are the [technical spec's](../spec/SPEC-v1.md) and are used verbatim. Names this spec had to add are listed in Appendix B; the ones that other components depend on are already defined in the technical spec, as Appendix B notes. Where this spec and the technical spec disagreed on a name, the technical spec's name is used.
 
-Scope change 1 (2026-10-18, parent PRD): Alarm.com and smart home control are not in v2.0. The Alarm.com credentials migrate as dormant Keychain items with no verification login (sections 5 and 6).
+Scope change 1 (2026-10-18, parent PRD): home security and smart home control are not in v2.0. The home security credentials migrate as dormant Keychain items with no verification login (sections 5 and 6).
 
 Scope change 2 (2026-12-24, parent PRD): Alexa is removed completely. The importer ignores Alexa data and credentials in the v1 database and lists them in its report as "not migrated" (section 4.7). Cutover and rollback involve only the host Mac. HiBoost is an optional, read-only integration, off by default (`integrations.hiboost.enabled = false`): the migration imports v1's `hiboost_history` only when the integration is enabled and otherwise writes it to an archive file (section 4.4). The v1 Deco names feed name sync (FR-22; section 4.2). Identifiers of removed checks, credential rows and preconditions stay reserved in this document.
 
@@ -147,7 +147,7 @@ The plan takes an in-memory snapshot (section 3.2, destination `:memory:`) and r
 | Check | What | How (read-only) | Blocking when |
 |---|---|---|---|
 | PL-01 | v1 root | `$V1` (or `--v1-root`) contains `app/backend/main.py`, the SQL files of `app/backend/migrations/` and `data/` | missing |
-| PL-02 | v1 runtime | read `~/Library/LaunchAgents/com.homesentinel.backend.plist` and, if present, `com.homesentinel.frontend.plist` with `plistlib` (Label, ProgramArguments, WorkingDirectory, names of EnvironmentVariables, and the `DB_PATH` value, which is a path); `launchctl print gui/<uid>/<label>` for state and PID; `ps -axo pid=,ppid=,command=` for processes running `backend/main.py` or the Vite server on port 2026. Result: `launchd` (the backend PID belongs to the launchd job), `unmanaged` (a backend process outside launchd; its PID, working directory and command name are recorded) or `stopped` | two backend processes |
+| PL-02 | v1 runtime | read `~/Library/LaunchAgents/com.homesentinel.backend.plist` and, if present, `com.homesentinel.watchdog.plist` and `com.homesentinel.frontend.plist` with `plistlib`. v1 installs the backend and the watchdog today; only an older install has the frontend agent. The agents found are recorded in `plan.json` as `labels`, and sections 8 to 10 act only on those (Label, ProgramArguments, WorkingDirectory, names of EnvironmentVariables, and the `DB_PATH` value, which is a path); `launchctl print gui/<uid>/<label>` for state and PID; `ps -axo pid=,ppid=,command=` for processes running `backend/main.py` or the Vite server on port 2026. Result: `launchd` (the backend PID belongs to the launchd job), `unmanaged` (a backend process outside launchd; its PID, working directory and command name are recorded) or `stopped` | two backend processes |
 | PL-03 | live database | candidates: `$V1/data/homesentinel.db`, each plist `DB_PATH`, and `--v1-db`. For each: existence, size and mtime of the database and its `-wal`; `lsof -nP -Fpn -- <db> <db>-wal` for holders. `live` = held by a v1 backend PID. If no candidate is held (v1 stopped), the newest by WAL or database mtime is chosen with a warning. A plist `DB_PATH` that differs from the live file is a warning | two live candidates (`two_live_databases`); none exists |
 | PL-04 | schema | `SELECT name FROM migrations ORDER BY id` equals the first n names of the list in `v1schema.py` (001 to 019), so any v1 schema up to 019 is accepted. Every table and column of that version exists (`PRAGMA table_info`); those that a later migration adds count as empty. Extra columns, and tables that section 4 does not name, are warnings listed by name | a migration newer than 019; a name that differs or is skipped; a missing table or column of the recorded version |
 | PL-05 | row counts | row counts per table, listed in the plan so that the import report can be compared with them | never |
@@ -165,12 +165,12 @@ The plan takes an in-memory snapshot (section 3.2, destination `:memory:`) and r
 | PL-17 | disk | free space on the `$HS_HOME` volume at least 3 times (v1 database plus WAL) plus 500 MB | below |
 | PL-18 | v2 state | `HS_HOME` exists with modes of spec 8.8; service installed (`com.homesentinel.v2`); `runtime.mode = "shadow"`; schema includes `0002_v1_migration`; `platform/fingerprint_key` present | any |
 | PL-19 | v1 logs | paths of the files in `~/Library/Logs/HomeSentinel/`, for the Deco lockout check (section 6.3) | never |
-| PL-20 | polling interval | v1 interval (`polling_config.polling_interval_seconds`, else `POLLING_INTERVAL_SECONDS`, else 60) versus effective `presence.interval_s` | never (a shorter v2 interval is reported; import sets it, section 4.6) |
+| PL-20 | polling interval | v1 interval (the larger of `polling_config.polling_interval_seconds` and `POLLING_INTERVAL_SECONDS`, where an unset variable counts as 60) versus effective `presence.interval_s` | never (a shorter v2 interval is reported; import sets it, section 4.6) |
 
 `plan.json` shape (abridged):
 
 ```json
-{"schema": 1, "created_at": "...", "v1": {"root": "...", "runtime": "launchd", "labels": ["com.homesentinel.backend", "com.homesentinel.frontend"],
+{"schema": 1, "created_at": "...", "v1": {"root": "...", "runtime": "launchd", "labels": ["com.homesentinel.backend", "com.homesentinel.watchdog"],
   "live_db": {"path": "...", "size_bytes": 1048576, "wal_bytes": 65536, "holders": [{"pid": 412, "command": "python"}]},
   "schema_ok": true, "counts": {"network_devices": 150}, "naive_time": {"device_events": "utc", "speed_tests": "utc (inferred)"}},
  "credentials": {"key_source": "data_key_file", "rows": {"deco_credentials": "encrypted"},
@@ -336,7 +336,7 @@ Values with mutability `api` or `command` (spec 9.2) become database overrides w
 
 | v1 source | v2 key | Rule |
 |---|---|---|
-| `polling_config.polling_interval_seconds`, `POLLING_INTERVAL_SECONDS` | `presence.interval_s` | the larger of the two present values, clamped to 30 to 600; never shorter than v1's during the parallel run (Presence FR-8.2) |
+| `polling_config.polling_interval_seconds`, `POLLING_INTERVAL_SECONDS` | `presence.interval_s` | the v1 interval of PL-20, clamped to 30 to 600; never shorter than v1's during the parallel run (Presence FR-8.2). The larger value is taken because which of the two v1 runs at depends on its version and its last restart |
 | `NETWORK_SUBNET` | `site.subnet` (file) | must be a valid CIDR /16 to /30 |
 | `HOME_GATEWAY_IP`, `CHESTER_HOST`, chester record host | `router.host` (file) | must agree; disagreement is a finding |
 | `HOME_LATENCY_MS` | `presence.home_check_max_rtt_ms` | clamped to 1 to 100 |
@@ -346,10 +346,12 @@ Values with mutability `api` or `command` (spec 9.2) become database overrides w
 | `CHESTER_SSH_PORT`, `CHESTER_SSH_USERNAME`, `CHESTER_SSH_KEY`, `CHESTER_SSH_KNOWN_HOSTS` | `router.ssh_port`, `router.ssh_username`, `router.ssh_key_path`, `router.known_hosts_path` (file) | only when they differ from the defaults; `CHESTER_SSH_HOST` must equal `router.host` |
 | `DECO_LOCAL_ENDPOINT`, deco record endpoint | `deco.local_endpoint` (command) | written by the credential step (section 5.3, C-03) |
 | `DECO_MODE`, deco record mode | none | `cloud` is a finding; v2 stays local (`deco.cloud_fallback_enabled = false`) |
-| `RETENTION_CLEANUP_HOUR`, `LOCAL_SERVICE_POLL_INTERVAL_SECONDS`, `BACKEND_PORT`, `CORS_ORIGINS`, `HOMESENTINEL_SERVICE_CONTROLS_ENABLED`, `HOMESENTINEL_API_KEY` | none | listed as not carried, with the reason (PRD 2.4) |
+| `RETENTION_CLEANUP_HOUR`, `LOCAL_SERVICE_POLL_INTERVAL_SECONDS`, `BACKEND_PORT`, `CORS_ORIGINS`, `HOMESENTINEL_SERVICE_CONTROLS_ENABLED`, `HOMESENTINEL_API_KEY`, `HOMESENTINEL_HOST`, `HOMESENTINEL_UI_PORT`, `HOMESENTINEL_FRONTEND_HOST`, `HOMESENTINEL_PROXY_TARGET`, `HOMESENTINEL_ALLOW_INSECURE_BIND`, `LOG_LEVEL` | none | listed as not carried, with the reason (PRD 2.4) |
+| `DB_PATH` | none | used only to find v1's database (PL-03) |
+| `HIBOOST_ENABLED` | none | not carried: v2 keeps its own `integrations.hiboost.enabled`. v1 has HiBoost on unless the value is `0`, `false`, `no` or `off`. If v1 has it on and v2 has it off, the plan reports a finding that does not block, so that the owner can decide before the import |
 | `HIBOOST_POLL_INTERVAL` | `integrations.hiboost.poll_interval_s` | only while HiBoost is on; clamped to the spec range. The import never changes `integrations.hiboost.enabled` |
 | `HIBOOST_API_URL` | none | not carried: the integration uses its own default (technical spec 4.11) |
-| `ALARM_COM_*` non-secret values | none | not carried: no Alarm.com setting exists in v2.0 (scope change 1) |
+| `ALARM_COM_*` non-secret values | none | not carried: no home security setting exists in v2.0 (scope change 1) |
 | `ALEXA_*`, `OAUTH_*` | none | not migrated (scope change 2) |
 
 ### 4.7 Not migrated
@@ -397,7 +399,7 @@ After a successful import: the issues of kind `pending` are retried, `rollup_ran
 3. Load the key (PL-10 order) into memory; decrypt every encrypted record of section 5.3; parse a record that holds plain JSON as it is. The `alexa_*` rows are counted by key name and not decrypted. A key that does not decrypt every encrypted row stops the step before any write (`key_mismatch`).
 4. Read environment sources (section 5.2) for the allowlisted names.
 5. Register every value with the redactor.
-6. Resolve each item of section 5.3 by precedence; build the item list.
+6. Resolve each item of section 5.3 by precedence, with the pairs of section 5.2 resolved together; build the item list.
 7. Write the items in the fixed order: `platform/fingerprint_key` (generated if absent, `source 'generated'`), `router/*`, `deco/*`, `hiboost/*` (dormant while HiBoost is off), `alarmcom/*` (dormant) and `platform/security_pin`. For each item: compute the fingerprint (spec 8.4); compare with `secret_refs`; write only if needed (section 5.7); write through `SecretStore.set`; read back and compare fingerprints (`keychain_readback_mismatch` fails the item); then one writer op upserts `secret_refs` (`status 'present'`, or `'dormant'` for the `alarmcom` items and, while HiBoost is off, the `hiboost` item; `source 'migration'`, `username`, `fingerprint`, `last_set_at`), resets a `locked` breaker of that integration as `PUT /secrets` does (spec 6.5; dormant items have none), appends audit `secret.migrate` (detail: name, fingerprint, `source_kind`, v1 record name) and inserts event `secret.changed`.
 8. Write settings: `deco.local_endpoint` (command key); non-secret record fields go to `settings-proposed.toml` (section 4.6).
 9. Write the report (section 5.7), drop all values, exit.
@@ -410,6 +412,8 @@ v1 reads `os.getenv` first and falls back to the database; its backend does not 
 2. `process_env`: the environment of an unmanaged v1 backend process, read with `ps -E -ww -o command= -p <pid>` and parsed only for allowlisted names (a value runs until the next ` NAME=` of an allowlisted name); if the output carries no environment, the source is reported `unreadable`;
 3. `app_settings_encrypted` or `app_settings_plain_json`: the database record, stored either encrypted or as plain JSON;
 4. `dotenv`: `$V1/app/.env` (comments, `export` prefix and single or double quotes handled), used only when the value is absent from all of the above, and marked in the report because v1 did not use it at runtime.
+
+**Pairs.** v1 uses the username and password of the Deco, HiBoost and home security accounts from the environment only when both are set, and the database record otherwise. C-01 with C-02, C-11 with C-12 and C-13 with C-14 are therefore each resolved as a pair: a source counts only if it holds both values. A lone value in the environment or in `.env` is not carried and is reported as a finding by variable name.
 
 The allowlist is the variables named in sections 4.6 and 5.3, except those marked "not migrated".
 
@@ -487,7 +491,7 @@ Needs the v2 service running (exit 5 otherwise) and calls its API with the CLI t
 | Integration | Check | Budget used | Notes |
 |---|---|---|---|
 | `router` | one SSH connection with the key and the pinned host key running `whoami` and the status read; one JSON-RPC session login and one system-info read only when capability detection puts a read on JSON-RPC (spec 4.7) | 1 SSH login of 30; 1 JSON-RPC login of 6 when used | reads are SSH-first (cellular FR-17.4) |
-| `hiboost` | when enabled: one login and one status read; when off: none | its own login budget when enabled; 0 when off | when off the result is `dormant` and the item's presence and fingerprint are checked locally |
+| `hiboost` | none before cutover | 0 | when enabled the result is `postponed` in shadow mode, because its first login happens after cutover (PRD FR-39.8); when off it is `dormant`. In both cases the item's presence and fingerprint are checked locally |
 | `deco` | only with `--deco` (6.3) | 1 of 3 | |
 | `alarmcom` | none | 0 | `dormant` (scope change 1): no login |
 | `platform/security_pin` | item present and in the spec 6.6 format | 0 | optionally the owner types the PIN to confirm it verifies |
@@ -502,7 +506,7 @@ Mesh FR-16.12. Preconditions, each a refusal with its code: `deco.enabled` is fa
 
 ### 6.4 HiBoost
 
-While `integrations.hiboost.enabled` is false, no HiBoost login happens during migration. When it is true, `verify` makes at most one login within the adapter's budget. v2 does not poll HiBoost during the parallel run, because it is not known whether v1 and v2 can hold vendor sessions at the same time. Polling starts at cutover, when `runtime.mode` becomes `primary` (technical spec 4.11).
+v2 makes no HiBoost login before cutover, even when `integrations.hiboost.enabled` is true, because it is not known whether v1 and v2 can hold vendor sessions at the same time (PRD FR-39.8, cellular FR-20.19). `verify` reports it as `postponed`. Polling starts at cutover, when `runtime.mode` becomes `primary` (technical spec 4.11), and cutover step 7 checks the login once.
 
 ## 7. Parallel run
 
@@ -515,8 +519,8 @@ While `integrations.hiboost.enabled` is false, no HiBoost login happens during m
 | Router writes (reservations, key install) | refused (`409 shadow_mode`); `router.host_key.trust` is local and allowed | spec 6.6 |
 | Speed tests | no scheduled test (`speedtest.run_in_shadow = false`); v1's tests are imported | Cellular FR-19.10 |
 | Deco | off (`deco.enabled = false`); one supervised verification | Mesh FR-16.11, FR-16.12 |
-| HiBoost | no polls, even if enabled (`skipped_mode`); if enabled, only the one login of `verify` or a manual test; polling starts at cutover | spec 4.11 |
-| Alarm.com | no adapter; credentials dormant | scope change 1 |
+| HiBoost | no polls and no login, even if enabled (`skipped_mode`); polling starts at cutover | spec 4.11 |
+| Home security | no adapter; credentials dormant | scope change 1 |
 | Home check | the gateway MAC is learned on the first home cycle; the owner confirms it once with `hs presence confirm-router-mac` (a confirmation, not re-entry) | spec 4.8 |
 | Name sync | the sync view and the daily drift check run on the imported Deco names; HomeSentinel name applies are allowed (local); Deco applies are refused | FR-22.21, spec 5.5 |
 | Local edits (names, notes, tags, groups, merges, suggestions, alert states) | allowed; carried forward by the three-way merge | PRD FR-40.1 |
@@ -533,7 +537,7 @@ Takes an in-memory snapshot at time `T` and reads v2 read-only. Writes `$MIG/rep
 | Presence | for each MAC: v1 `online` matches if v2 has `present` evidence within `[T - presence.absent_after_s, T + presence.absent_after_s]`; v1 `offline` matches if v2 has none within `[T - presence.absent_after_s, T]`, or v1's `last_seen` is within `presence.absent_after_s` of `T`; `unknown` excluded | yes (zero mismatches) |
 | Names and notes | v1 versus v2 per mapped device; every difference must be a recorded conflict or pending suggestion | yes |
 | Reservations | v1 `static_ip_enabled` and `reserved_ip` versus `dhcp_reservations` (router truth): a router reservation missing from v2 is red; a v1 flag the router does not confirm is listed (the router wins, Cellular section 7) | yes |
-| Polling interval | effective `presence.interval_s` not shorter than v1's | yes |
+| Polling interval | effective `presence.interval_s` not shorter than the v1 interval of PL-20 | yes |
 | Speed | v1 tests since the last import (count to import); after an import, the latest test identical | |
 | Radio | v2 poll samples versus v1 test cellular columns within 300 s: band agreement at least 90 percent and median RSRP difference at most 3 dB | |
 | Integrations | v2 health `ok` for `router` and `oui` | yes |
@@ -562,7 +566,7 @@ Takes an in-memory snapshot at time `T` and reads v2 read-only. Writes `$MIG/rep
 | P4 | a successful rehearsal within the last 14 days (not required by `--rehearsal` itself) |
 | P5 | reserved (removed in scope change 2) |
 | P6 | reserved (removed in scope change 2) |
-| P7 | latest verification: `router` `ok`, and `hiboost` `ok` if it is enabled; dormant items present; Deco supervised verification `ok` within 30 days; no Deco login in the last hour |
+| P7 | latest verification: `router` `ok`; the `hiboost` item present if it is enabled (its login is postponed to step 7); dormant items present; Deco supervised verification `ok` within 30 days; no Deco login in the last hour |
 | P8 | reserved (removed in scope change 2) |
 | P9 | interactive TTY; a PIN exists and is not locked out; the owner enters the PIN and types `cutover` (ADR 0007); this confirmation is also the step-up for the credential re-sync of step 3 |
 
@@ -575,19 +579,19 @@ Durations are targets; each step has a timeout of twice its target, and a timeou
 | 1 | Audit `migration.cutover` outcome `requested`; insert a `v1_migration_runs` row | | | 0 |
 | 2 | Online backup of v2 (`pre-cutover-<ts>.db`) | backup verified | none | 1 min |
 | 3 | Credential re-sync (section 5.7) | read-back fingerprints | none (v1 unchanged) | 1 min |
-| 4 | Stop v1: for `com.homesentinel.frontend` then `com.homesentinel.backend`: `launchctl disable gui/<uid>/<label>` (persists across logins, stored by launchd, not in v1's files) then `launchctl bootout gui/<uid>/<label>`. Unmanaged: the owner stops it and confirms. **Monitoring gap starts.** | no v1 process holds the database (`lsof`) within 30 s; the backend PID is gone | `launchctl enable` then `launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/<label>.plist`; wait for v1 health (section 9) | 1 min |
+| 4 | Stop v1: for each label the plan recorded, in the order `com.homesentinel.watchdog`, `com.homesentinel.frontend`, `com.homesentinel.backend`: `launchctl disable gui/<uid>/<label>` (persists across logins, stored by launchd, not in v1's files) then, if `launchctl print` shows it loaded, `launchctl bootout gui/<uid>/<label>`. The labels that were loaded are recorded for the undo. Unmanaged: the owner stops it and confirms. **Monitoring gap starts.** | no v1 process holds the database (`lsof`) within 30 s; the backend PID is gone | for each recorded label in reverse order: `launchctl enable`, then, if it was loaded, `launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/<label>.plist`; wait for v1 health (section 9) before the watchdog, which starts last | 1 min |
 | 5 | Final incremental import from a snapshot of the now quiescent database (section 3.2 step 1) | import report balanced (exit 11 is a failure) | none (v2-only data) | 2 min |
 | 6 | Switch v2: stop the service, write overrides `runtime.mode = "primary"` and `deco.enabled = true`, start the service | `/api/v1/status` mode `primary`; within 6 minutes one `mesh.poll` ok (one Deco login, Mesh FR-16.13) and one `presence.cycle` ok | write the shadow values back and restart | 6 min |
-| 7 | Check v2: `hs status --json` and `hs integrations test router` | database healthy, the router and Deco health `ok`, no job overdue | none | 1 min |
+| 7 | Check v2: `hs status --json`, `hs integrations test router` and, if HiBoost is enabled, one `hs integrations test hiboost` | database healthy, the health of the router, the Deco and, if enabled, HiBoost `ok`, no job overdue | none | 1 min |
 | 8 | Audit `migration.cutover` outcome `ok` with step timings; `state.json` phase `cut_over` with the record rollback needs (labels, plist paths, cutover time) | | | 0 |
 
-Budget: about 12 minutes, at most 30 minutes. The monitoring gap runs from step 4 to the first successful `presence.cycle` in step 6 and is at most 10 minutes (PRD FR-40.6). Every step writes `migration.cutover_step` audit entries (`requested`, then `ok` or `failed`). No step contacts a cloud service.
+Budget: about 12 minutes, at most 30 minutes. The monitoring gap runs from step 4 to the first successful `presence.cycle` in step 6 and is at most 10 minutes (PRD FR-40.6). Every step writes `migration.cutover_step` audit entries (`requested`, then `ok` or `failed`). No step contacts a cloud service, except HiBoost's from step 6 on when that integration is enabled.
 
 **Failure.** Unless `--no-auto-rollback`, a failed step triggers the undo of every completed step in reverse order, which ends with v1 running and v2 back in shadow mode, then exit 7 with the failed step's code. The audit records `failed`.
 
 ### 8.3 Rehearsal (`--rehearsal`)
 
-Needs the PIN like cutover (P9), with the typed word `rehearse` instead of `cutover`. Runs steps 1 to 7, then runs the full rollback (section 9) and verifies v1. A rehearsal needs a window the owner chooses (about 20 minutes, with one Deco login) and at least one hour after the last Deco login, because step 6 logs in to the Deco. The result (`ok` with durations, or the failure) is stored as a `rehearsal` run and in `state.json` for P4.
+Needs the PIN like cutover (P9), with the typed word `rehearse` instead of `cutover`. Runs steps 1 to 7, then runs the full rollback (section 9) and verifies v1. A rehearsal needs a window the owner chooses (about 20 minutes, with one Deco login and, if HiBoost is enabled, its login too) and at least one hour after the last Deco login, because step 6 logs in to the Deco. The result (`ok` with durations, or the failure) is stored as a `rehearsal` run and in `state.json` for P4.
 
 ## 9. Rollback: `hs migrate rollback`
 
@@ -597,7 +601,7 @@ Preconditions: phase `cut_over`, or a cutover in progress; interactive TTY; the 
 |---|---|---|---|
 | 1 | Audit `migration.rollback` outcome `requested` | | 0 |
 | 2 | Stop v2 (`hs service stop`); write overrides `runtime.mode = "shadow"`, `deco.enabled = false` | service stopped | 1 min |
-| 3 | Start v1: `launchctl enable gui/<uid>/<label>` then `launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/<label>.plist`, backend then frontend (if v1 has a frontend agent). Unmanaged: the command shows the recorded working directory and command name and waits for the owner | `GET https://127.0.0.1:8443/api/health` returns 200 within 60 s; the v1 database mtime advances within two polling intervals | 3 min |
+| 3 | Start v1: `launchctl enable gui/<uid>/<label>` then `launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/<label>.plist`, for the labels recorded at cutover: the backend, then the frontend if v1 has that agent, then the watchdog once the health check passes. Unmanaged: the command shows the recorded working directory and command name and waits for the owner | `GET https://127.0.0.1:8443/api/health`, or the same address over plain HTTP, returns 200 within 60 s. v1 serves HTTP when it has no certificate; its self-signed certificate is accepted for this check only; the v1 database mtime advances within two polling intervals | 3 min |
 | 4 | Delta report and audit outcome `ok`; `state.json` phase `rolled_back`. With `--keep-v2-shadow`, start v2 again in shadow mode | | 0 |
 
 Budget: under 10 minutes (AT-MIG-29).
@@ -622,8 +626,8 @@ Budget: under 10 minutes (AT-MIG-29).
 Preconditions: phase `cut_over` for at least `--min-stable-days` (default 30; the owner decides); no rollback since; a verified v2 backup within 36 hours; PIN plus step-up (security class). Each step asks for its own confirmation and can be declined; declined steps can be run later.
 
 1. **Archive the database.** Snapshot of the stopped v1 database (section 3.2, scrubbed of `app_settings`) written with `VACUUM INTO` to `$MIG/archive/v1-final-<date>.db`, integrity checked, SHA-256 recorded, mode 0400.
-2. **Archive the LaunchAgents.** Move v1's plists (`com.homesentinel.backend.plist` and, if present, `com.homesentinel.frontend.plist`) from `~/Library/LaunchAgents/` to `$MIG/archive/launchagents/` (mode 0600). The disabled overrides in launchd stay and have no effect.
-3. **Remove the key file.** Delete `$V1/data/.credential_key` and `$V1/app/backend/.credential_key` if present. Encrypted rows in any remaining v1 database copy can then no longer be read on this Mac.
+2. **Archive the LaunchAgents.** Move v1's plists (`com.homesentinel.backend.plist` and, if present, `com.homesentinel.watchdog.plist` and `com.homesentinel.frontend.plist`) from `~/Library/LaunchAgents/` to `$MIG/archive/launchagents/` (mode 0600). The disabled overrides in launchd stay and have no effect.
+3. **Remove the key file.** Delete `$V1/data/.credential_key`, `$V1/app/backend/.credential_key` and any `.credential_key` under `$V1/plist-backups/`, where v1's installer keeps replaced versions, if present. Encrypted rows in any remaining v1 database copy can then no longer be read on this Mac.
 4. **Offer removal of the remaining v1 files** (default keep, PRD open question 7): v1's database files and backups, `$V1/app/.env`, and the `$V1` folder.
 5. Audit `migration.retire` and one `migration.retire_step` per step; report `$MIG/reports/retire-<date>.json`; phase `retired`.
 
@@ -635,7 +639,7 @@ Preconditions: phase `cut_over` for at least `--min-stable-days` (default 30; th
 | Router password | the router | `hs secrets set router/password` |
 | Router SSH key | `hs router install-key` installs a new key | |
 | HiBoost account password | the vendor app | `hs secrets set hiboost/password` |
-| Alarm.com password and 2FA cookie | Alarm.com | `hs secrets set alarmcom/password` |
+| Home security password and 2FA cookie | the provider's site or app | `hs secrets set alarmcom/password` |
 
 ## 11. Testing
 
@@ -643,14 +647,14 @@ All tests live in `tests/migration/` and run offline in CI (spec 14.1). File nam
 
 ### 11.1 Synthetic v1 builder
 
-`tests/migration/v1_builder.py` builds a complete v1 tree in a temp directory: `data/homesentinel.db` created by applying the files of `fixtures/v1/schema/` (001 to 019) in order, all of them or up to a chosen one, copied from `backend/migrations/` of the v1 repository, the `migrations` table with the same names, `app/backend/migrations/` placeholders, LaunchAgent plists in a fake home, a `.env`, a key file, and fake log files. It never uses real data. All sizes below are chosen test sizes.
+`tests/migration/v1_builder.py` builds a complete v1 tree in a temp directory: `data/homesentinel.db` created by applying the files of `fixtures/v1/schema/` (001 to 019) in order, all of them or up to a chosen one, copied from `backend/migrations/` of the v1 repository, the `migrations` table with the same names, `app/backend/migrations/` placeholders, LaunchAgent plists in a fake home (backend and watchdog, as v1 installs them today; `malformed` has the old frontend agent instead of the watchdog), a `.env`, a key file, and fake log files. It never uses real data. All sizes below are chosen test sizes.
 
 Scenarios (`fixtures/v1/scenarios/<name>.json`, generator parameters only):
 
 | Scenario | Content |
 |---|---|
-| `full` | 150 devices (100 named, 60 with randomized MACs, every type `unknown`, no notes, 40 Deco names of which 25 equal the friendly name, 30 node pins, 20 static reservations), `ip_history` as lists of `{ip, seen_at}`, the three timestamp formats of PL-06 with naive values in UTC, 600 events (580 `disconnected`, 20 `new_device`), 600 alerts (580 `device_offline`, 20 `new_device`) with none dismissed and some seen, 4,000 speed tests (80 percent with CA columns, some failures), 50,000 booster rows on 4 bands every 300 s, 40 rows in `alexa_devices` and the `alexa_*` keys (to prove they are not migrated), 500 insights, 500 local service events and 5,000 samples, 0 groups and Alarm.com rows |
-| `malformed` | MAC variants and case or separator duplicates, `ip_history` entries missing `ip` or `seen_at`, foreign and double-encoded shapes, an unlisted device type, every timestamp class plus unparseable values and one table whose naive values fit neither UTC nor local time, the unused event and alert types (`connected`, `online`, `offline`, `device_reconnected`) and dismissed alerts, orphan events, 3 Alarm.com rows, NULLs in every nullable column |
+| `full` | 150 devices (100 named, 60 with randomized MACs, every type `unknown`, no notes, 40 Deco names of which 25 equal the friendly name, 30 node pins, 20 static reservations), `ip_history` as lists of `{ip, seen_at}`, the three timestamp formats of PL-06 with naive values in UTC, 600 events (580 `disconnected`, 20 `new_device`), 600 alerts (580 `device_offline`, 20 `new_device`) with none dismissed and some seen, 4,000 speed tests (80 percent with CA columns, some failures), 50,000 booster rows on 4 bands every 300 s, 40 rows in `alexa_devices` and the `alexa_*` keys (to prove they are not migrated), 500 insights, 500 local service events and 5,000 samples, 0 groups and home security rows |
+| `malformed` | MAC variants and case or separator duplicates, `ip_history` entries missing `ip` or `seen_at`, foreign and double-encoded shapes, an unlisted device type, every timestamp class plus unparseable values and one table whose naive values fit neither UTC nor local time, the unused event and alert types (`connected`, `online`, `offline`, `device_reconnected`) and dismissed alerts, orphan events, 3 home security rows, NULLs in every nullable column |
 | `plain_json` | one credential record stored as plain JSON |
 | `wrong_key` | the key file does not match the rows |
 | `two_live_dbs`, `unmanaged_v1`, `stopped_v1` | runtime variants with a fake process table and fake `lsof` |
@@ -675,7 +679,7 @@ Scenarios (`fixtures/v1/scenarios/<name>.json`, generator parameters only):
 | `test_importer_malformed.py` | balance equation holds with every reject reason present |
 | `test_importer_perf.py` | full scenario under 5 minutes (marker `perf`) |
 | `test_credentials_mapping.py` | every row of section 5.3 with fingerprints equal to the canaries' (AT-MIG-14), dormant statuses (AT-MIG-35), `router/ssh_password` set and unset (AT-MIG-37) |
-| `test_credentials_precedence.py` | environment over database, `.env` fallback marked (AT-MIG-15); plain JSON record and wrong key (AT-MIG-16); PIN rule (AT-MIG-19) |
+| `test_credentials_precedence.py` | environment over database, a lone environment value of a pair left out with a finding, `.env` fallback marked (AT-MIG-15); plain JSON record and wrong key (AT-MIG-16); PIN rule (AT-MIG-19) |
 | `test_credentials_resync.py` | `unchanged`, single-item update, `kept (set in v2)` (AT-MIG-17) |
 | `test_credentials_verify.py` | per-integration call counts on the fakes, zero for dormant integrations (AT-MIG-20, AT-MIG-21, AT-MIG-35); Deco preconditions, PIN and single login (AT-MIG-22) |
 | `test_credentials_canaries.py` | full plan, snapshot, import, credentials and verify run, then a byte scan of stdout, stderr, the log file, every file under `$MIG`, the v2 database, WAL and backups, events and audit rows for every canary and its derived forms (spec 8.5) (AT-MIG-18) |

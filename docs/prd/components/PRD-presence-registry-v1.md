@@ -252,7 +252,7 @@ All carried by the [migration PRD](PRD-migration-v1.md) importer from a snapshot
 | `static_ip_enabled`, `reserved_ip` | shown from the router read (FR-1.3); the v1 values are kept for the parity check |
 | `device_groups`, `device_group_members` | groups |
 
-- Credentials: the router SSH private key (`~/.ssh/homesentinel_chester`) and pinned host key file (`~/.ssh/homesentinel_known_hosts`) are referenced in place by path ([ADR 0003](../../adr/0003-secrets-in-keychain.md)); the key is already installed on the router, so nothing is re-installed. v1 uses `CHESTER_SSH_PASSWORD` for SSH when it is set and otherwise the router password; when it is set, it moves to the Keychain with the others (FR-39) for the cellular key reinstall action only.
+- Credentials: the router SSH private key (`router.ssh_key_path`) and pinned host key file (`router.known_hosts_path`) are referenced in place by path ([ADR 0003](../../adr/0003-secrets-in-keychain.md)); the key is already installed on the router, so nothing is re-installed. v1 uses `CHESTER_SSH_PASSWORD` for SSH when it is set and otherwise the router password; when it is set, it moves to the Keychain with the others (FR-39) for the cellular key reinstall action only.
 - The router MAC for the home check (FR-8.3) is learned on the first cycle that sees the configured gateway address, then confirmed by me once in settings; this is a confirmation, not a credential.
 - Parity check at M1: for every MAC v1 reports online, v2 reports present within one "absent after" window, and vice versa (parent M1 exit).
 

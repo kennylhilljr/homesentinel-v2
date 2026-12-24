@@ -10,7 +10,7 @@
 
 This spec owns the concrete technical names that the PRDs defer: module paths, REST paths, table DDL, event names, CLI commands, MCP tools, settings keys and Keychain item names. Component PRDs, the migration spec and the test plan use these names verbatim. A name changes only through a new version of this spec.
 
-Scope change 1 (2026-10-18): Alarm.com and smart home control are not in v2.0. The Alarm.com credentials are still migrated, as dormant Keychain items (section 8.4).
+Scope change 1 (2026-10-18): home security and smart home control are not in v2.0. The home security credentials are still migrated, as dormant Keychain items (section 8.4).
 
 Scope change 2 (2026-12-24): Alexa is removed completely. FR-21 and FR-23 are removed and their ids are reserved; FR-22 stays as name sync between HomeSentinel and the Deco mesh only (section 5.5). HiBoost returns as an optional, read-only integration that is off by default (FR-20, section 4.11). Milestone M4 is now "Cutover". Section numbers, requirement ids, work unit ids and appendix item numbers are never renumbered or reused; a removed one keeps a one-line reserved entry.
 
@@ -38,7 +38,7 @@ HomeSentinel v2 is one Python service plus a built single-page UI, a CLI (`hs`) 
 | Inbound internet | none; no tunnels, no Tailscale Funnel | ADR 0002 |
 | Outbound | only to configured integration endpoints, the Ookla servers reached from the router, and `127.0.0.1` for Ollama | NFR-1 |
 | Secrets | macOS login Keychain, service `homesentinel-v2`; never in the database, logs, fixtures or git | ADR 0003, FR-29 |
-| Presence source | gateway router (OpenWrt "Chester") over SSH; ARP fallback only when the router is unreachable | ADR 0004 |
+| Presence source | gateway router (OpenWrt) over SSH; ARP fallback only when the router is unreachable | ADR 0004 |
 | Run modes | `shadow` (parallel run beside v1, no external writes, no Deco polling) and `primary` (after cutover) | PRD 12, FR-40 |
 
 File system locations (all created with mode 0700 for directories and 0600 for files; the process sets `umask 077` at start):
@@ -60,10 +60,10 @@ File system locations (all created with mode 0700 for directories and 0600 for f
 | `~/Library/Logs/HomeSentinel-v2/homesentinel.log` | structured JSON log, rotated |
 | `~/Library/Logs/HomeSentinel-v2/launchd.out.log`, `launchd.err.log` | launchd stdout and stderr |
 | `~/Library/LaunchAgents/com.homesentinel.v2.plist` | rendered from `deploy/launchd/com.homesentinel.v2.plist.template` |
-| `~/.ssh/homesentinel_chester` | router SSH private key (v1's file, reused in place by default) |
-| `~/.ssh/homesentinel_known_hosts` | pinned router host key (v1's file, reused in place by default) |
+| the path in `router.ssh_key_path` | router SSH private key (v1's file, reused in place by default) |
+| the path in `router.known_hosts_path` | pinned router host key (v1's file, reused in place by default) |
 
-v1 is installed under `~/Library/Application Support/HomeSentinel/`, with its database, credential key and certificates in the `data` folder there. The migration reads from that folder, and its path is configurable (migration spec 0.1). v1's folder, its LaunchAgents (`com.homesentinel.backend`, `com.homesentinel.frontend`) and its repository are never written by v2 (ADR 0001).
+v1 is installed under `~/Library/Application Support/HomeSentinel/`, with its database, credential key and certificates in the `data` folder there. The migration reads from that folder, and its path is configurable (migration spec 0.1). v1's folder, its LaunchAgents (`com.homesentinel.backend`, `com.homesentinel.watchdog` and, on older installs, `com.homesentinel.frontend`) and its repository are never written by v2 (ADR 0001).
 
 ## 2. Repository layout and dependency policy
 
@@ -460,7 +460,7 @@ Per-action verify windows are in the action catalog (section 6.9).
   6. the result is scanned by `tools/scan_secrets.py`; recording fails if anything matches.
 - **Contract tests** (`tests/contract/test_<integration>.py`) run each adapter against its fixture replay transport and against its fake, through `AdapterRunner`, and assert parse results, capability detection, budget refusal, breaker transitions and `WriteResult` statuses.
 
-### 4.7 router (OpenWrt gateway "Chester")
+### 4.7 router (OpenWrt gateway)
 
 Transport and identity:
 
@@ -541,7 +541,7 @@ Booster status and RF history from the vendor's cloud service (FR-20). The integ
 
 - **Off.** `hiboost.poll` is not registered, `adapters/registry.py` builds no adapter, no request is sent, the API routes below return 409 `integration_disabled`, and the page section is hidden. The Keychain item `hiboost/password` is kept with `secret_refs.status = 'dormant'`.
 - **On.** `PUT /integrations/hiboost/enabled` or `hs integrations enable hiboost` turns it on live; the settings file turns it on at the next start. Each of them sets a stored `dormant` item to `present`. Turning it off reverses this and keeps the stored samples.
-- **Shadow mode.** The integration can be enabled before cutover, which lets the import load v1's history and lets `POST /integrations/hiboost/test` and `hs migrate verify` make their one login. `hiboost.poll` records `skipped_mode` until `runtime.mode` is `primary`, because it is not known whether v1 and v2 can hold vendor sessions at the same time (cellular PRD, open question 2).
+- **Shadow mode.** The integration can be enabled before cutover, which lets the import load v1's history. Nothing logs in until `runtime.mode` is `primary` (migration FR-39.8): `hiboost.poll` records `skipped_mode`, `POST /integrations/hiboost/test` returns 409 `shadow_mode`, and `hs migrate verify` reports `postponed`, because it is not known whether v1 and v2 can hold vendor sessions at the same time (cellular PRD, open question 2).
 - **Reads.** Each poll logs in when no session is held, reads the booster status and the per-band RF parameters, and writes one `hiboost_samples` row per booster and band with the reading time in `sampled_at`. Login, request signing and field decoding follow v1's `services/hiboost_client.py` and are fixed by the fixtures of M2-07 (Appendix A item 14). The base URL is `integrations.hiboost.base_url` and the account name is `secret_refs.username` of `hiboost/password`.
 - **Missing and changed fields.** A field the booster does not report is stored as NULL, is `null` in the API, and reads "not reported" in the UI and in human CLI output. The adapter keeps the list of vendor field names recorded in the fixtures. If an expected field is absent and the same object holds a name that is not on that list, the shape has changed: the adapter raises `ProtocolError`, health becomes `degraded` with reason `response_changed`, nothing from that poll is stored, and the last reading stays visible with its time.
 - **Capability:** `hiboost.status.read`. Budgets, backoff and breaker are the common ones, with the defaults of section 9.2. A failure changes only the health of `hiboost`.
@@ -571,7 +571,7 @@ Removed in scope change 2; number reserved.
 
 ### 4.16 alarmcom (removed in scope change 1)
 
-v2.0 has no Alarm.com adapter, table, page, setting or optional dependency. The credential migration moves `alarmcom/password` and `alarmcom/twofa_cookie` into the Keychain as dormant items, and makes no Alarm.com login.
+v2.0 has no home security adapter, table, page, setting or optional dependency. The credential migration moves `alarmcom/password` and `alarmcom/twofa_cookie` into the Keychain as dormant items, and makes no home security login.
 
 ### 4.17 ollama (local model)
 
@@ -1547,7 +1547,7 @@ Applying a name goes through actions (`sync.homesentinel_name.set`, `sync.deco_n
 |---|---|---|---|---|
 | GET | `/integrations` | none | `{items: [Health plus budgets {login: {used, limit}, request: {used, limit}} and capabilities]}` | R |
 | GET | `/integrations/{name}` | none | the same plus `health_log` (latest 50) | R |
-| POST | `/integrations/{name}/test` | none | `Health`; performs `probe()` and, if needed, one login within budget; allowed while the integration is disabled (the supervised Deco verification in shadow mode uses this); for `router` it exercises SSH and, when a JSON-RPC read is in use, one JSON-RPC session; a success sets that integration's `secret_refs` rows to `verified` with `last_verified_at`, a failure to `failed` (migration spec 6.1); refused with 404 for `alarmcom`, which has no adapter, and with 409 `integration_disabled` for `hiboost` while it is off | O |
+| POST | `/integrations/{name}/test` | none | `Health`; performs `probe()` and, if needed, one login within budget; allowed while the integration is disabled (the supervised Deco verification in shadow mode uses this); for `router` it exercises SSH and, when a JSON-RPC read is in use, one JSON-RPC session; a success sets that integration's `secret_refs` rows to `verified` with `last_verified_at`, a failure to `failed` (migration spec 6.1); refused with 404 for `alarmcom`, which has no adapter, and for `hiboost` with 409 `integration_disabled` while it is off and 409 `shadow_mode` in shadow mode | O |
 | POST | `/integrations/{name}/reset` | none | `Health`; closes an `open` or `locked` breaker; audited | O |
 | PUT | `/integrations/{name}/enabled` | `{enabled}` | `Health`; audited; 409 `shadow_mode` for `deco` in shadow mode; for `hiboost` it writes `integrations.hiboost.enabled` (section 4.11) | O |
 | GET | `/settings` | none | `{items: [{key, value, default, source: "default"\|"file"\|"db"\|"env", mutability, type, description}]}`; `default` is `null` for the required keys of section 9.1 | R |
@@ -1671,7 +1671,7 @@ Every transition is written to `audit_log` (category `control`) in the same writ
 | `sync.homesentinel_name.set` | safe_write | device | `{name, source: "deco", item_id}` | always | `devices.friendly_name` equals `name` on re-read and a `device_field_history` row with that source exists; 5 s |
 | `sync.deco_name.set` | safe_write | device | `{client_mac, name, item_id}` | `mesh.client_name.write` (unsupported unless `deco.client_name_write_enabled`) | the client list shows the name on the next poll and again on the poll after it (`verified`); seen on one poll only (`unverified`); not seen, or reverted by the second poll (`failed`); window `2 * deco.poll_interval_s + 60` s (mesh FR-16.14) |
 
-There are no booster, smart home or Alarm.com actions. Security-class actions are `router.ssh_key.install` and `router.host_key.trust`; credential and PIN changes are also security class but are not catalog actions. The catalog is the single source for the UI, CLI and MCP; `docs/reference/actions.md` is generated from it.
+There are no booster, smart home or home security actions. Security-class actions are `router.ssh_key.install` and `router.host_key.trust`; credential and PIN changes are also security class but are not catalog actions. The catalog is the single source for the UI, CLI and MCP; `docs/reference/actions.md` is generated from it.
 
 ## 7. Events
 
@@ -1790,15 +1790,15 @@ Complete list of Keychain items (`secrets/names.py` `KEYCHAIN_ITEMS`):
 | `platform/mcp_token` | local API token for the MCP server | generated by `hs service install` | service, MCP server |
 | `platform/security_pin` | salted scrypt hash of the security PIN (never the PIN; ADR 0007) | v1 `SECURITY_PIN` if the credential migration finds one, hashed on import; otherwise set by `hs secrets set-pin` | service |
 | `platform/fingerprint_key` | 32-byte key for secret fingerprints, as 43 characters of unpadded base64url | generated | service |
-| `router/password` | router (Chester) password, used only for JSON-RPC fallback reads and, when `router/ssh_password` is absent, once per `router.ssh_key.install` action | v1 `chester_credentials` | router |
+| `router/password` | router password, used only for JSON-RPC fallback reads and, when `router/ssh_password` is absent, once per `router.ssh_key.install` action | v1 `chester_credentials` | router |
 | `router/ssh_password` | router SSH password, used only by the `router.ssh_key.install` handler, once per action; there is no general password fallback | v1 `CHESTER_SSH_PASSWORD`, only when it is set (v1 then uses it instead of the router password for SSH) | router (`router.ssh_key.install` only) |
 | `router/ssh_key_passphrase` | passphrase of the router SSH key, only if it has one | v1 `CHESTER_SSH_KEY_PASSPHRASE` if set | router |
 | `deco/password` | TP-Link account password for the Deco local API | v1 `deco_credentials` | deco |
 | `hiboost/password` | Signal Supervisor account password for the optional HiBoost integration; `dormant` while `integrations.hiboost.enabled` is false (section 4.11) | v1 `hiboost_credentials` | hiboost (only when enabled) |
-| `alarmcom/password` | Alarm.com password; **dormant** (scope change 1) | v1 `alarm_com_credentials` | none |
-| `alarmcom/twofa_cookie` | Alarm.com 2FA device cookie; **dormant** (scope change 1) | v1 `alarm_com_credentials` | none |
+| `alarmcom/password` | Home security password; **dormant** (scope change 1) | v1 `alarm_com_credentials` | none |
+| `alarmcom/twofa_cookie` | Home security 2FA device cookie; **dormant** (scope change 1) | v1 `alarm_com_credentials` | none |
 
-Non-secret metadata lives in `secret_refs.username` (router SSH and JSON-RPC user, Deco account email, HiBoost account, Alarm.com user) or in settings (`deco.local_endpoint`). The mapping from each v1 field to these items is owned by the migration spec, which reads a v1 value whether it is stored encrypted or as plain JSON. Dormant items have `secret_refs.status = 'dormant'`; startup step 9 does not count them as missing for any integration, `hs doctor` lists them as dormant, and `hs secrets verify` skips them.
+Non-secret metadata lives in `secret_refs.username` (router SSH and JSON-RPC user, Deco account email, HiBoost account, home security user) or in settings (`deco.local_endpoint`). The mapping from each v1 field to these items is owned by the migration spec, which reads a v1 value whether it is stored encrypted or as plain JSON. Dormant items have `secret_refs.status = 'dormant'`; startup step 9 does not count them as missing for any integration, `hs doctor` lists them as dormant, and `hs secrets verify` skips them.
 
 Fingerprint: `"hmac256:" + hex(HMAC-SHA256(platform/fingerprint_key, value))[:16]`, keyed with the 32 decoded bytes. Shown by `hs secrets list` and `GET /secrets` so the owner can tell whether a value changed without seeing it.
 
