@@ -121,8 +121,8 @@ Numbering: FR-38.x is the data import, FR-39.x the credentials and verification,
 
 ### 3.1 Principles and preflight (FR-38)
 
-- **FR-38.1** No migration step writes, renames, changes permissions on or deletes any file of v1 (its tree, its data directory, its LaunchAgent plists, the router key files) before retirement. Stopping and starting v1's services at cutover and rollback uses launchd only. *AC: in the harness, a hash and modification-time manifest of the synthetic v1 tree (excluding SQLite's shared-memory file) is identical before and after every migration command except retirement.*
-- **FR-38.2** The v1 database is read only through a consistent snapshot taken while v1 keeps running, never by queries against the live file. *AC: with a fake v1 writer committing every 100 ms, the snapshot passes an integrity check and contains every transaction committed before it started.*
+- **FR-38.1** No migration step writes, renames, changes permissions on or deletes any file of v1 (its tree, its data directory, its LaunchAgent plists, the router key files) before retirement. Stopping and starting v1's services at cutover, at rollback and for a paused snapshot (FR-38.2) uses launchd only. *AC: in the harness, a hash and modification-time manifest of the synthetic v1 tree (excluding SQLite's shared-memory file) is identical before and after every migration command except retirement.*
+- **FR-38.2** The v1 database is read only through a consistent snapshot taken while v1 keeps running, never by queries against the live file. If that fails, I can ask for a paused snapshot: it stops v1, reads, and starts v1 again. When v1 is already stopped, as at cutover and retirement, the snapshot is taken from the stopped database. *AC: with a fake v1 writer committing every 100 ms, the snapshot passes an integrity check and contains every transaction committed before it started.*
 - **FR-38.3** Every step is idempotent and resumable: re-running a finished step changes nothing, and re-running an interrupted step finishes the work without duplicates. *AC: an import killed after any batch and re-run equals a clean run in counts and checksums.*
 - **FR-38.4** Every step ends with its own verification and a report that contains names, counts, checksums and statuses, never a secret value.
 - **FR-38.5** A preflight plan finds v1 (default `~/Library/Application Support/HomeSentinel`, configurable), decides which database the running v1 uses, checks the schema version (v1 migrations 001 to 019; the importer accepts up to 019 and refuses anything newer), classifies the timestamp formats of every table and verifies the naive-time interpretation per table, finds the key source, lists credential keys and the field names inside each credential record, lists environment variable names, and checks the router key files and the disk space. Any blocking finding stops the later steps. *AC: with two v1 databases open by two processes, the plan exits with a blocking finding naming both paths.*
@@ -189,6 +189,7 @@ Numbering: FR-38.x is the data import, FR-39.x the credentials and verification,
 | Action | Class | Confirmation |
 |---|---|---|
 | Plan, snapshot, compare, parity, status | read | none |
+| Paused snapshot (stops v1 briefly and starts it again) | safe write (open question 11) | none beyond asking for the pause; refuses when v1 is not running |
 | Import (writes only v2's database) | safe write | none beyond running it; v2's service is paused for the duration |
 | Credential migration (writes the Keychain) | security | interactive session on the Mac; when a PIN exists, the PIN plus step-up (PIN re-entered and `migrate` typed; [ADR 0007](../../adr/0007-local-identity-and-step-up.md)); before any PIN exists, typing `migrate` (the first credential entry exception of platform FR-28.9; this step may itself set the PIN from v1's, and if it does not, setting a PIN is the required next step) |
 | Verification of the router | read (uses login budgets) | none |
@@ -233,7 +234,7 @@ This component is the migration. Each sibling's section 7 states what it needs c
 ## 9. Open questions
 
 1. Closed by scope change 2.
-2. How is v1 started on the Mac? If it is not managed by launchd, cutover asks me to stop it by hand and rollback tells me how to start it. The plan records the answer.
+2. How is v1 started on the Mac? If it is not managed by launchd, cutover and a paused snapshot ask me to stop it by hand, and I am told how to start it again. The plan records the answer.
 3. Closed by scope change 2.
 4. Closed: P-MIG-18 has AT-MESH-27.
 5. Closed by scope change 2.
@@ -242,6 +243,7 @@ This component is the migration. Each sibling's section 7 states what it needs c
 8. Closed: HiBoost is off during the import unless I turn it on first. While it is off, v1's booster history is archived (FR-38.11).
 9. Closed: v1 and v2 never poll HiBoost together; v2 starts after cutover (FR-39.8).
 10. Closed: v1 `alexa_name` values are not carried over.
+11. Should a paused snapshot need the PIN? It stops v1's monitoring for a short time, and [ADR 0007](../../adr/0007-local-identity-and-step-up.md) asks for the PIN for every disruptive action but does not name this one. Default: safe write without a PIN, because it can be needed before a PIN exists and a PIN lockout must not keep v1 stopped.
 
 ## 10. Acceptance tests
 
