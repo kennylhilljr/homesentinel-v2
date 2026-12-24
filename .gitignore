@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
+htmlcov/
+# Node
+node_modules/
+web/dist/
+# Local data and secrets: never commit
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+data/
+backups/
+# Tool state
+.DS_Store
+.claude/settings.local.json
+.harnesskit/
