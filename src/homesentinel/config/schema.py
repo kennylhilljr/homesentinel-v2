@@ -75,11 +75,19 @@ def _ipv4(text: str) -> ipaddress.IPv4Address | None:
 
 
 def _is_subnet(text: str) -> bool:
+    # IPv4Network also takes netmasks and hostmasks, which are not CIDR form.
+    if re.fullmatch(r"[0-9.]+/(?:1[6-9]|2[0-9]|30)", text) is None:
+        return False
     try:
-        network = ipaddress.IPv4Network(text)
+        ipaddress.IPv4Network(text)
     except ValueError:
         return False
-    return "/" in text and 16 <= network.prefixlen <= 30
+    return True
+
+
+def _is_host_in(address: ipaddress.IPv4Address, subnet: ipaddress.IPv4Network) -> bool:
+    """Tell whether a device can have the address: not the network or broadcast address."""
+    return address in subnet and address not in (subnet.network_address, subnet.broadcast_address)
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -557,11 +565,11 @@ class Settings(_Section):
             host = ipaddress.IPv4Address(self.router.host)
             if host.is_global:
                 problems.append("router.host must be a LAN address, not a public one")
-            elif subnet is not None and host not in subnet:
-                problems.append("router.host must be inside site.subnet")
+            elif subnet is not None and not _is_host_in(host, subnet):
+                problems.append("router.host must be a host address inside site.subnet")
         endpoint = self.deco.local_endpoint.removeprefix("http://")
-        if endpoint and subnet is not None and ipaddress.IPv4Address(endpoint) not in subnet:
-            problems.append("deco.local_endpoint must be inside site.subnet")
+        if endpoint and subnet and not _is_host_in(ipaddress.IPv4Address(endpoint), subnet):
+            problems.append("deco.local_endpoint must be a host address inside site.subnet")
         if not _resolves_to_loopback(urlsplit(self.ollama.base_url).hostname or ""):
             problems.append("ollama.base_url must resolve to loopback")
         for name in ("absent_after_s", "unknown_after_s"):

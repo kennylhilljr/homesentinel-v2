@@ -11,7 +11,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, get_origin
 
 from pydantic import ValidationError
 from pydantic_core import ErrorDetails
@@ -125,12 +125,36 @@ def _refused(key: str) -> str:
 
 
 def _unknown(name: str, value: object) -> Iterator[str]:
-    """Name an unknown entry, or every field inside it when it is a table."""
+    """Name an unknown entry, or every field inside it when it holds tables."""
     if isinstance(value, dict) and value:
         for part, inner in value.items():
             yield from _unknown(f"{name}.{part}", inner)
+    elif isinstance(value, list) and any(isinstance(item, dict | list) for item in value):
+        for index, item in enumerate(value):
+            yield from _unknown(f"{name}[{index}]", item)
     else:
         yield _refused(name)
+
+
+def _misplaced(key: str, value: object) -> Iterator[str]:
+    """Name the fields of tables inside a known setting, which has none.
+
+    Each layer is checked before the merge, so that an override cannot hide them.
+    """
+    if isinstance(value, dict) and get_origin(KEYS[key].field.annotation) is dict:
+        for part, inner in value.items():
+            name = f"{key}.{part}"
+            secret = not isinstance(inner, int) and _SECRET_NAME.search(part)
+            if secret or isinstance(inner, dict | list):
+                yield from _unknown(name, inner)
+    elif isinstance(value, dict) and not value:
+        yield f"{key} must be a value, not a table"
+    elif isinstance(value, dict):
+        yield from _unknown(key, value)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            if isinstance(item, dict | list):
+                yield from _unknown(f"{key}[{index}]", item)
 
 
 def _flatten(
@@ -140,6 +164,7 @@ def _flatten(
         name = prefix + part
         # A quoted TOML key with a dot must not pass for a nested key.
         if "." not in part and name in KEYS:
+            problems.extend(_misplaced(name, value))
             values[name] = value
         elif "." not in part and name in _SECTIONS:
             if isinstance(value, dict):
@@ -180,6 +205,7 @@ def _read_database(overrides: Mapping[str, object], problems: list[str]) -> dict
         elif not database_allowed(KEYS[key].mutability):
             problems.append(f"{key} cannot have a database override; set it in the settings file")
         else:
+            problems.extend(_misplaced(key, value))
             values[key] = value
     return values
 
@@ -192,8 +218,12 @@ def _read_environment(environ: Mapping[str, str], problems: list[str]) -> dict[s
         if not environment_allowed(key):
             problems.append(f"{key} can never come from the environment; unset {variable}")
             continue
-        if rest != rest.upper() or key not in KEYS:
+        if key not in KEYS:
             problems.append(f"{_refused(key)} (environment variable {variable})")
+            continue
+        canonical = _ENV_PREFIX + key.upper().replace(".", "__")
+        if variable != canonical:
+            problems.append(f"{key}: {variable} must be written {canonical}")
             continue
         try:
             parsed = tomllib.loads(f"value = {environ[variable]}")
@@ -202,6 +232,7 @@ def _read_environment(environ: Mapping[str, str], problems: list[str]) -> dict[s
         if set(parsed) != {"value"}:
             problems.append(f"{key}: {variable} is not a TOML literal (strings need quotes)")
             continue
+        problems.extend(_misplaced(key, parsed["value"]))
         values[key] = parsed["value"]
     return values
 

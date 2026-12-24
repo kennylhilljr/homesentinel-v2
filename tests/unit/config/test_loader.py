@@ -272,3 +272,74 @@ def test_fake_adapters_refuse_the_default_home(tmp_path: Path) -> None:
         assert caught.value.exit_code == 78
         check_fake_adapters_home("real", base | extra)
     check_fake_adapters_home("fake", base | {"HS_HOME": str(tmp_path / "dev")})
+
+
+ROUTER_HOST = {"HS__ROUTER__HOST": '"10.77.0.1"'}
+EVENT_DAYS = {"HS__RETENTION__EVENT_TYPE_DAYS": "{}"}
+QUIET_HOURS = {"HS__SPEEDTEST__QUIET_HOURS": "[]"}
+
+
+@pytest.mark.at("AT-PLAT-27")
+@pytest.mark.parametrize("overridden", [False, True])
+@pytest.mark.parametrize(
+    ("text", "name", "override"),
+    [
+        (f'[router.host]\npassword = "{CANARY}"\n', "router.host.password", ROUTER_HOST),
+        (f'[router.host.a]\ntoken = "{CANARY}"\n', "router.host.a.token", ROUTER_HOST),
+        (f'[[router.host]]\npassword = "{CANARY}"\n', "router.host[0].password", ROUTER_HOST),
+        (
+            f'[speedtest]\nquiet_hours = [{{ token = "{CANARY}" }}]\n',
+            "speedtest.quiet_hours[0].token",
+            QUIET_HOURS,
+        ),
+        (
+            f'[retention.event_type_days]\npassword = "{CANARY}"\n',
+            "retention.event_type_days.password",
+            EVENT_DAYS,
+        ),
+        (
+            f'[retention.event_type_days.x]\npassword = "{CANARY}"\n',
+            "retention.event_type_days.x.password",
+            EVENT_DAYS,
+        ),
+        (f'[[cloud]]\npassword = "{CANARY}"\n', "cloud[0].password", ROUTER_HOST),
+    ],
+)
+def test_at_plat_27_a_secret_inside_a_setting_is_named_even_when_overridden(
+    tmp_path: Path, text: str, name: str, override: dict[str, str], overridden: bool
+) -> None:
+    message = refused(tmp_path, text, env=override if overridden else {})
+    assert f"{name} looks like a secret" in message
+    assert CANARY not in message
+
+
+@pytest.mark.parametrize("text", ["[router.host]\ncolour = 1\n", "[router.host]\n"])
+def test_a_table_in_place_of_a_value_is_refused_when_overridden(tmp_path: Path, text: str) -> None:
+    assert "router.host" in refused(tmp_path, text, env=ROUTER_HOST)
+
+
+def test_a_table_in_a_database_override_is_refused_when_overridden(tmp_path: Path) -> None:
+    message = refused(
+        tmp_path,
+        database={"presence.interval_s": {"password": CANARY}},
+        env={"HS__PRESENCE__INTERVAL_S": "30"},
+    )
+    assert "presence.interval_s.password looks like a secret" in message
+    assert CANARY not in message
+
+
+def test_a_mapping_setting_keeps_its_entries(tmp_path: Path) -> None:
+    # secret.changed is an event type of the catalog, not a secret.
+    text = '[retention.event_type_days]\n"device.present" = 3\n"secret.changed" = 9\n'
+    loaded = load(tmp_path, text)
+    assert loaded.value("retention.event_type_days") == {"device.present": 3, "secret.changed": 9}
+
+
+@pytest.mark.parametrize(
+    "variable", ["HS__SERVER.PORT", "HS__INTEGRATIONS.HIBOOST__HISTORY_DAYS", "HS__Server__Port"]
+)
+def test_only_the_canonical_variable_name_is_accepted(tmp_path: Path, variable: str) -> None:
+    canonical = variable.upper().replace(".", "__")
+    load(tmp_path, env={canonical: "2000"})
+    for env in ({variable: "2000"}, {variable: "2000", canonical: "2000"}):
+        assert f"{variable} must be written {canonical}" in refused(tmp_path, env=env)
