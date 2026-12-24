@@ -1,5 +1,6 @@
 """The loader: precedence, sources, required keys, refusals and exit code 78."""
 
+import re
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -343,3 +344,38 @@ def test_only_the_canonical_variable_name_is_accepted(tmp_path: Path, variable: 
     load(tmp_path, env={canonical: "2000"})
     for env in ({variable: "2000"}, {variable: "2000", canonical: "2000"}):
         assert f"{variable} must be written {canonical}" in refused(tmp_path, env=env)
+
+
+@pytest.mark.at("AT-PLAT-27")
+@pytest.mark.parametrize("env", [{}, EVENT_DAYS])
+@pytest.mark.parametrize("name", ["pin", "password", "router.password", "auth.pin"])
+def test_at_plat_27_a_numeric_secret_in_a_mapping_is_named(
+    tmp_path: Path, name: str, env: dict[str, str]
+) -> None:
+    message = refused(tmp_path, f'[retention.event_type_days]\n"{name}" = 918273\n', env=env)
+    assert f"retention.event_type_days.{name} looks like a secret" in message
+    assert "918273" not in message
+
+
+def test_every_event_type_of_the_catalog_may_have_its_own_retention(tmp_path: Path) -> None:
+    spec = (Path(__file__).parents[3] / "docs/spec/SPEC-v1.md").read_text()
+    catalog = spec.split("### 7.2 Catalog")[1].split("## 8. ")[0]
+    types = re.findall(r"^\| `([a-z_]+\.[a-z_]+)` \|", catalog, re.MULTILINE)
+    assert {"secret.changed", "system.stopping"} < set(types)
+    days = dict.fromkeys(types, 3)
+    loaded = load(tmp_path, database={"retention.event_type_days": days})
+    assert loaded.value("retention.event_type_days") == days
+
+
+@pytest.mark.parametrize("env", [{}, EVENT_DAYS])
+@pytest.mark.parametrize("name", [918273, None, ("a", "b")])
+def test_a_database_mapping_with_a_name_that_is_not_text_is_refused(
+    tmp_path: Path, name: object, env: dict[str, str]
+) -> None:
+    message = refused(tmp_path, database={"retention.event_type_days": {name: CANARY}}, env=env)
+    assert message == "retention.event_type_days: every entry name must be text (database override)"
+
+
+def test_a_database_key_that_is_not_text_is_refused(tmp_path: Path) -> None:
+    message = refused(tmp_path, database={918273: CANARY})
+    assert message == "every key must be text (database override)"

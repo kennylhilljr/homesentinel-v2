@@ -31,6 +31,8 @@ _SECRET_NAME = re.compile(
     "|pin|hmac|signature|api_?key|private_key|credential",
     re.IGNORECASE,
 )
+# Event types of the catalog (spec 7.2) that the pattern above matches by accident.
+_NOT_SECRET = {"secret.changed", "system.stopping"}
 
 
 class ConfigError(Exception):
@@ -117,10 +119,14 @@ def _not_set(key: str, path: Path) -> str:
     return f"{key} is not set; add it to {path}"
 
 
+def _looks_secret(key: str) -> str:
+    return f"{key} looks like a secret; secrets are never settings (use the Keychain)"
+
+
 def _refused(key: str) -> str:
     """Describe a key that does not exist."""
     if _SECRET_NAME.search(key.rpartition(".")[2]):
-        return f"{key} looks like a secret; secrets are never settings (use the Keychain)"
+        return _looks_secret(key)
     return f"{key} is not a known setting"
 
 
@@ -144,9 +150,10 @@ def _misplaced(key: str, value: object) -> Iterator[str]:
     if isinstance(value, dict) and get_origin(KEYS[key].field.annotation) is dict:
         for part, inner in value.items():
             name = f"{key}.{part}"
-            secret = not isinstance(inner, int) and _SECRET_NAME.search(part)
-            if secret or isinstance(inner, dict | list):
+            if isinstance(inner, dict | list):
                 yield from _unknown(name, inner)
+            elif part not in _NOT_SECRET and _SECRET_NAME.search(part):
+                yield _looks_secret(name)
     elif isinstance(value, dict) and not value:
         yield f"{key} must be a value, not a table"
     elif isinstance(value, dict):
@@ -200,7 +207,12 @@ def _read_file(path: Path, required: bool, problems: list[str]) -> dict[str, Any
 def _read_database(overrides: Mapping[str, object], problems: list[str]) -> dict[str, Any]:
     values: dict[str, Any] = {}
     for key, value in overrides.items():
-        if key not in KEYS:
+        # The caller decodes these from storage, so do not trust the type of a name.
+        if not isinstance(key, str):
+            problems.append("every key must be text (database override)")
+        elif isinstance(value, dict) and not all(isinstance(part, str) for part in value):
+            problems.append(f"{key}: every entry name must be text (database override)")
+        elif key not in KEYS:
             problems.append(f"{_refused(key)} (database override)")
         elif not database_allowed(KEYS[key].mutability):
             problems.append(f"{key} cannot have a database override; set it in the settings file")
