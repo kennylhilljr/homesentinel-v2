@@ -1,0 +1,416 @@
+"""AT-PLAT-55: every secret shape through every sink, and what must survive redaction."""
+
+import json
+import re
+import threading
+import time
+from base64 import b64encode, urlsafe_b64encode
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import quote, quote_plus
+
+import pytest
+
+from homesentinel.secrets.memory import MemorySecretStore
+from homesentinel.secrets.names import KEYCHAIN_ITEMS
+from homesentinel.secrets.redact import MAX_ERROR_LENGTH, SINKS, Redactor, is_secret_name
+
+# With characters that each encoding writes in its own way, and bytes that give "+" and "/".
+VALUE = "HSCANARY ü/+&=?'\"\\~>>>???-7f3a"
+COOKIE = "device=HSCANARYcookie1; Path=/interface/home; id=short; other=HSCANARY%2Fcookie2"
+
+
+def armor(word: str, kind: str = "") -> str:
+    """Return a header or footer line of a key file.
+
+    It is put together here, so that no secret scanner takes this file for one with a key in it.
+    """
+    return "-----" + " ".join(filter(None, [word, kind, "PRIVATE", "KEY"])) + "-----"
+
+
+def fake_key(kind: str) -> str:
+    body = "HSCANARY not a key\n" * 2
+    return f"{armor('BEGIN', kind)}\n{body}{armor('END', kind)}"
+
+
+PRIVATE_KEY = fake_key("OPENSSH")
+
+
+def redactor_with(**values: str) -> Redactor:
+    redactor = Redactor()
+    for field, value in values.items():
+        redactor.register(f"router/{field}", value)
+    return redactor
+
+
+DATA = VALUE.encode()
+REGISTERED = {
+    "plain": VALUE,
+    "base64": b64encode(DATA).decode(),
+    "base64 without padding": b64encode(DATA).decode().rstrip("="),
+    "url-safe base64": urlsafe_b64encode(DATA).decode(),
+    "percent-encoded base64": quote(b64encode(DATA).decode(), safe=""),
+    "percent-encoded": quote(VALUE, safe=""),
+    "percent-encoded path": quote(VALUE),
+    "percent-encoded form": quote_plus(VALUE),
+    "percent-encoded in lower case": re.sub("%..", lambda m: m[0].lower(), quote(VALUE, safe="")),
+    "hex": DATA.hex(),
+    "upper case hex": DATA.hex().upper(),
+    "json": json.dumps(VALUE)[1:-1],
+    "json with unicode": json.dumps(VALUE, ensure_ascii=False)[1:-1],
+    "repr": repr(VALUE)[1:-1],
+    "repr of bytes": repr(DATA)[2:-1],
+    "cookie string": COOKIE,
+    "first cookie part": "HSCANARYcookie1",
+    "encoded cookie part": "HSCANARY%2Fcookie2",
+    "decoded cookie part": "HSCANARY/cookie2",
+    "hex of a cookie part": b"HSCANARYcookie1".hex(),
+}
+
+# Never registered: only the name or the shape gives them away.
+SHAPES = {
+    "bearer": "sent Bearer HSCANARY.a-b_c/d+e== to it",
+    "bearer in lower case": "authorization failed for bearer HSCANARYx",
+    "basic": f"sent Basic {b64encode(b'HSCANARY:x').decode()} to it",
+    "authorization header": "Authorization: Custom HSCANARY HSCANARY2\r\nHost: x",
+    "cookie header": "Cookie: a=HSCANARY1; b=HSCANARY2",
+    "set-cookie header": "Set-Cookie: a=HSCANARY1; Path=/; HttpOnly",
+    "cookie object": "<Cookie lang=HSCANARY for router.test/>",
+    "stok in a path": "GET /cgi-bin/luci/;stok=HSCANARY/admin/x?form=login",
+    "stok in a query": "http://router.test/?a=1&stok=HSCANARY&b=2",
+    "sysauth": "sysauth_http=HSCANARY; path=/",
+    "encoded query": "next=%2Fx%3Ftoken%3DHSCANARY",
+    "bracket name": "user[password]=HSCANARY&x=1",
+    "python repr": str({"password": "HSCANARY it's", "x": 1}),
+    "json text": json.dumps({"token": 'HSCANARY " HSCANARY2', "x": 1}),
+    "json in json": json.dumps(json.dumps({"token": 'HSCANARY " HSCANARY2', "x": 1})),
+    "json list": json.dumps({"tokens": ["HSCANARY1", ["HSCANARY2 ]"]], "x": 1}, indent=1),
+    "open bracket": "session: {'a': 'HSCANARY1', 'b': 'HSCANARY2'",
+    "open quote": "password='HSCANARY1 HSCANARY2",
+    "header pairs": str([(b"cookie", b"a=HSCANARY"), ("X-Csrf", "HSCANARY")]),
+    "ssh key": f"key {PRIVATE_KEY} end",
+    "cut ssh key": PRIVATE_KEY[:80],
+    "ssh key in json": json.dumps({"x": PRIVATE_KEY}),
+    "rsa key": fake_key("RSA"),
+    "partly registered": "password=HSCANARYknownHSCANARYunknown",
+}
+LEAK = re.compile("HSCANARY|SFNDQU5BUl|48534341", re.IGNORECASE)
+
+
+@pytest.fixture
+def redactor() -> Redactor:
+    return redactor_with(login=VALUE, cookie=COOKIE, other="HSCANARYknown")
+
+
+def carriers(text: str) -> dict[str, object]:
+    """The ways in which one text can reach a sink."""
+    return {
+        "text": text,
+        "bytes": text.encode(),
+        "bytearray": bytearray(text.encode()),
+        "memoryview": memoryview(text.encode()),
+        "exception": RuntimeError(text),
+        "nested": {"a": [1, {"b": (text, {text})}]},
+        "mapping key": {text: 1},
+        "object": SimpleNamespace(name=text) if "\\" not in text else Path(text),
+    }
+
+
+@pytest.mark.at("AT-PLAT-55")
+@pytest.mark.parametrize("sink", SINKS)
+@pytest.mark.parametrize("shape", [*REGISTERED, *SHAPES])
+def test_at_plat_55_no_shape_passes_a_sink(redactor: Redactor, sink: str, shape: str) -> None:
+    secret = {**REGISTERED, **SHAPES}[shape]
+    for carrier, value in carriers(secret).items():
+        shown = repr(SINKS[sink](redactor, value))
+        assert not LEAK.search(shown), carrier
+        assert secret not in shown, carrier
+        assert "[REDACTED" in shown, carrier
+
+
+@pytest.mark.at("AT-PLAT-55")
+@pytest.mark.parametrize("sink", SINKS)
+def test_at_plat_55_every_keychain_value_read_from_a_store(sink: str) -> None:
+    redactor = Redactor()
+    values = {name: f"HSCANARY-{index}-x" for index, name in enumerate(KEYCHAIN_ITEMS)}
+    store = MemorySecretStore(values, on_read=redactor.register)
+    for name, value in values.items():
+        assert store.get(name) == value
+        assert SINKS[sink](redactor, f"got {value}.") == f"got [REDACTED:{name}]."
+
+
+def test_sinks_name_every_sink_of_the_requirement() -> None:
+    assert set(SINKS) == {
+        "log",
+        "event",
+        "alert",
+        "api_response",
+        "cli_output",
+        "mcp_output",
+        "error_message",
+        "fixture",
+    }
+
+
+def test_the_account_is_shown_only_for_registered_values() -> None:
+    redactor = redactor_with(login="hunter22")
+    assert redactor.text("a hunter22 b") == "a [REDACTED:router/login] b"
+    assert redactor.text("password=other") == "password=[REDACTED]"
+    assert redactor.text("password=hunter22&a=1") == "password=[REDACTED:router/login]&a=1"
+    assert redactor.text("Authorization: Bearer hunter22") == (
+        "Authorization: Bearer [REDACTED:router/login]"
+    )
+    assert redactor.redact({"password": "hunter22", "token": "x"}) == {
+        "password": "[REDACTED:router/login]",
+        "token": "[REDACTED]",
+    }
+
+
+def test_text_around_a_known_value_is_not_kept_under_a_secret_name() -> None:
+    redactor = redactor_with(login="hunter22")
+    for text in ('password="tail99 hunter22"', "password=hunter22tail99", "pin=tail99hunter22"):
+        assert "tail99" not in redactor.text(text)
+    assert redactor.redact({"token": "tail99 hunter22"}) == {"token": "[REDACTED]"}
+
+
+def test_a_marker_for_an_unknown_account_hides_nothing() -> None:
+    assert redactor_with(login="x1").text("token=[REDACTED:hunter2]") == "token=[REDACTED]"
+
+
+def test_the_longest_value_wins() -> None:
+    redactor = redactor_with(short="abcd", long="abcdefgh")
+    assert redactor.text("abcdefgh abcd") == "[REDACTED:router/long] [REDACTED:router/short]"
+
+
+def test_the_first_account_of_a_shared_value_is_kept() -> None:
+    assert redactor_with(one="same", two="same").text("same") == "[REDACTED:router/one]"
+
+
+def test_a_replaced_value_stays_registered() -> None:
+    redactor = Redactor()
+    store = MemorySecretStore({"router/password": "first-one"}, on_read=redactor.register)
+    store.get("router/password")
+    store.set("router/password", "second-one")
+    store.get("router/password")
+    assert "one" not in redactor.text("first-one second-one")
+
+
+def test_an_empty_value_is_ignored() -> None:
+    assert redactor_with(login="").text("abc") == "abc"
+
+
+def test_a_value_equal_to_a_word_of_the_marker() -> None:
+    redactor = redactor_with(login="password", other="REDACTED")
+    once = redactor.text("password REDACTED")
+    assert once == "[REDACTED:router/login] [REDACTED:router/other]"
+    assert redactor.text(once) == once
+
+
+@pytest.mark.parametrize("text", [*REGISTERED.values(), *SHAPES.values()])
+def test_a_second_pass_changes_nothing(redactor: Redactor, text: str) -> None:
+    once = redactor.text(text)
+    assert redactor.text(once) == once
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "password",
+        "PASSWD",
+        "x_secret_y",
+        "token",
+        "Cookie",
+        "Set-Cookie",
+        "Authorization",
+        "stok",
+        "sysauth",
+        "sid",
+        "X-HS-CSRF",
+        "session",
+        "pin",
+        "security_pin",
+        "hmac",
+        "signature",
+        "api_key",
+        "X-Api-Key",
+        "apiKey",
+        "ssh_key_passphrase",
+        "private_key",
+        "passwordError",
+    ],
+)
+def test_secret_names(name: str) -> None:
+    assert is_secret_name(name)
+    assert Redactor().redact({name: "x"}) == {name: "[REDACTED]"}
+
+
+@pytest.mark.parametrize(
+    "name", ["ping_ms", "ssid", "mesh.pin_mode", "secret.changed", "host", "SessionExpired"]
+)
+def test_names_that_only_look_secret(name: str) -> None:
+    assert not is_secret_name(name)
+    assert Redactor().redact({name: "x"}) == {name: "x"}
+    # The exemption is for the name, not for a registered value.
+    assert redactor_with(login="hunter22").redact({name: "hunter22"}) != {name: "hunter22"}
+
+
+def test_values_under_a_secret_name() -> None:
+    data = {"pin": 123456, "token": None, "session": True, "secret": {"a": "b"}, "cookie": ""}
+    assert Redactor().redact(data) == {
+        "pin": "[REDACTED]",
+        "token": None,
+        "session": True,
+        "secret": "[REDACTED]",
+        "cookie": "",
+    }
+    assert Redactor().redact({b"token": b"abc", 5: 1.5}) == {"token": "[REDACTED]", 5: 1.5}
+    assert Redactor().redact([("cookie", "a=b"), ("host", "h")]) == [
+        ("cookie", "[REDACTED]"),
+        ("host", "h"),
+    ]
+
+
+def test_a_registered_number_is_found_in_a_number() -> None:
+    redactor = redactor_with(login="482913")
+    assert redactor.redact([482913, 1, 2.5]) == ["[REDACTED:router/login]", 1, 2.5]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "device 02:00:00:00:00:01 at 192.0.2.7 joined: ok",
+        "http://router.test:80/a?form=login&x=1",
+        "token: None, password=null",
+        "SessionExpired: log in again",
+        "secret is missing: router/password",
+        "['password', 'name']",
+        "Basic settings",
+        '{"ping_ms": 12.5, "ssid": "home"}',
+        "password=",
+        'password=""',
+    ],
+)
+def test_harmless_text_is_unchanged(text: str) -> None:
+    assert Redactor().text(text) == text
+
+
+def test_what_follows_a_value_is_kept() -> None:
+    redactor = Redactor()
+    assert redactor.text("a=1&token=x&b=2") == "a=1&token=[REDACTED]&b=2"
+    assert redactor.text('{"tokens": ["a", "]"], "b": 2}') == '{"tokens": [REDACTED], "b": 2}'
+    assert json.loads(redactor.text('{"token": "a\\"b", "b": 2}')) == {
+        "token": "[REDACTED]",
+        "b": 2,
+    }
+    assert redactor.text("Cookie: a=b\r\nHost: h") == "Cookie: [REDACTED]\r\nHost: h"
+
+
+def test_input_is_not_changed() -> None:
+    data = {"password": "x", "a": ["Bearer y"]}
+    Redactor().redact(data)
+    assert data == {"password": "x", "a": ["Bearer y"]}
+
+
+class Broken:
+    def __str__(self) -> str:
+        raise ValueError("HSCANARY")
+
+
+def test_strange_input_does_not_crash(redactor: Redactor) -> None:
+    cycle: list[object] = [VALUE]
+    cycle.append(cycle)
+    deep: object = VALUE
+    for _ in range(5000):
+        deep = [deep]
+    strange = [bytes(range(256)) * 10, "\ud800\x00", cycle, deep, Broken(), 10**5000, float("nan")]
+    for sink in SINKS.values():
+        for value in strange:
+            assert not LEAK.search(repr(sink(redactor, value)))
+    assert not LEAK.search(redactor.text((b"\xff\x00" + DATA + b"\xfe").decode(errors="replace")))
+    assert not LEAK.search(str(redactor.redact(b"\xff\x00" + DATA + b"\xfe")))
+    redactor.register("router/odd", "\ud800HSCANARYodd")
+    assert not LEAK.search(redactor.text("\ud800HSCANARYodd"))
+
+
+LONG = [
+    "a",
+    "pin",
+    " ",
+    "password=",
+    "password='",
+    'token:\\"',
+    "\\",
+    '"',
+    "'",
+    "[",
+    "session: [",
+    armor("BEGIN"),
+    "-",
+    "Bearer ",
+    "Basic ",
+    "Basic aaaa",
+    "a.",
+    "A.A",
+    "<Cookie ",
+    "('a', '",
+    "[REDACTED",
+    "HSCANARY ",
+    "\x00\xff",
+]
+
+
+@pytest.mark.parametrize("unit", LONG)
+def test_long_input_takes_linear_time(redactor: Redactor, unit: str) -> None:
+    """A pattern that backtracks would need minutes or hours here."""
+    text = unit * (300_000 // len(unit))
+    start = time.process_time()
+    redactor.text(text)
+    redactor.text("token" + text)
+    assert time.process_time() - start < 10
+
+
+def test_a_secret_deep_in_long_input_is_found(redactor: Redactor) -> None:
+    assert not LEAK.search(redactor.text("x " * 500_000 + VALUE + " y" * 500_000))
+
+
+def test_error_message_is_short_and_stable() -> None:
+    """Wherever the cut falls, the next sink neither finds more nor makes the text longer."""
+    redactor = redactor_with(login="hunter22")
+    assert redactor.error_message(ValueError("no")) == "no"
+    for tail in ("hunter22", "password=hunter22", "password='abc'", "Bearer abc", "token: [1, 2]"):
+        for length in range(MAX_ERROR_LENGTH - 60, MAX_ERROR_LENGTH + 2):
+            message = redactor.error_message("x" * length + " " + tail + " y" * 200)
+            assert MAX_ERROR_LENGTH - 60 <= len(message) <= MAX_ERROR_LENGTH
+            assert "hunter" not in message
+            assert redactor.text(message) == message
+
+
+def test_escaped_forms_in_exceptions_and_nested_json(redactor: Redactor) -> None:
+    for secret in ("HSCANARY'a", 'HSCANARY"a', "HSCANARY\\a", "HSCANARY\na", "HSCANARYé'\"a"):
+        redactor.register("router/odd", secret)
+        for text in (
+            str(KeyError(f"{secret} \"quoted\" 'words'")),
+            repr(f'{secret} "x"'.encode()),
+            json.dumps(json.dumps({"a": secret})),
+            str(KeyError(json.dumps({"a": secret}))),
+        ):
+            assert not LEAK.search(redactor.text(text)), text
+
+
+def test_repr_shows_no_value(redactor: Redactor) -> None:
+    assert repr(redactor) == "<Redactor: 3 values>"
+
+
+def test_registering_from_many_threads_loses_nothing() -> None:
+    redactor = Redactor()
+    values = [f"HSCANARY-{index:03}" for index in range(40)]
+    threads = [
+        threading.Thread(target=redactor.register, args=("router/password", value))
+        for value in values
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not LEAK.search(redactor.text(" ".join(values)))

@@ -1,0 +1,376 @@
+"""The redaction layer: no secret passes a sink in any form listed in spec 8.5.
+
+Three steps work on text. Registered values and their derived forms go first, because only they
+are exact. Then the value of every key with a secret name goes, and last the known shapes. No
+pattern here may backtrack over long input, because upstream bodies reach this code.
+"""
+
+import json
+import re
+from base64 import b64encode, urlsafe_b64encode
+from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
+from threading import Lock
+from types import MappingProxyType
+from urllib.parse import quote, unquote
+
+REDACTED = "[REDACTED]"
+MAX_ERROR_LENGTH = 300
+
+_MIN_COOKIE_PART = 8
+_MAX_DEPTH = 50
+
+# The scrub list of spec 8.5. Every entry matches anywhere in a name.
+_SECRET_NAME = re.compile(
+    "password|passwd|passphrase|secret|token|cookie|authorization|stok|sysauth|sid|csrf|session"
+    "|pin|hmac|signature|api[_-]?key|private[_-]?key",
+    re.IGNORECASE,
+)
+# Names of the spec that the list matches by accident. Their values still pass the other steps.
+_NOT_SECRET = frozenset(
+    {
+        "ping",
+        "ping_ms",
+        "ping_avg",
+        "ssid",
+        "pinned_node_mac",
+        "pinned_mesh_node_mac",
+        "pin_mode",
+        "pin_match",
+        "pin_max_attempts",
+        "pin_lockout_s",
+        "secret.changed",
+        "system.stopping",
+    }
+)
+# "SessionExpired: reason" in an exception text is a class name and its message.
+_EXCEPTION_NAME = re.compile(r"(?:\w+\.)*[A-Z]\w*(?:Error|Exception|Expired)")
+_WHOLE_LINE_NAME = re.compile("cookie|authorization", re.IGNORECASE)
+_COOKIE_ATTRIBUTES = {"domain", "expires", "max-age", "path", "priority", "samesite", "version"}
+
+# A name and what separates it from its value: `a=`, `"a": `, `\"a\": `, `u[a]=`, `a%3D`, or the
+# comma in `('a', 'value')`, which is how lists of header pairs print.
+_KEY = re.compile(
+    r"""(?<![\w.-])(?P<name>[\w.-]++)"""
+    r"""(?:[\\"'\]]{0,8}+[ \t]{0,8}+(?:[:=]=?>?|%3[AaDd])[ \t]*+|(?P<pair>["'],[ ]?)(?=b?["']))"""
+)
+_PAIR_START = re.compile(r"""\(b?["']\Z""")
+_QUOTED = re.compile(
+    r"""b?(?:"(?P<double>(?:[^"\\]++|\\.)*+)|'(?P<single>(?:[^'\\]++|\\.)*+))""", re.DOTALL
+)
+_ESCAPED_QUOTED = re.compile(
+    r"""b?(?P<slashes>\\{1,16}+)(?P<quote>["'])(?P<body>.*?)(?:(?<!\\)(?P=slashes)(?P=quote)|\Z)""",
+    re.DOTALL,
+)
+_NO_VALUE = re.compile(r"""(?:None|null|[Tt]rue|[Ff]alse)(?=[\s,;&)}\]"']|\Z)""")
+_UNQUOTED = re.compile(r"""[^\s&"']*+""")
+_LINE = re.compile(r"[^\r\n]*+")
+_BRACKET_TOKEN = re.compile(
+    r""""(?:[^"\\]++|\\.)*+"?|'(?:[^'\\]++|\\.)*+'?|[\[{(]|[\])}]|[^"'\[\](){}]++""", re.DOTALL
+)
+
+# "[ ]" keeps secret scanners from taking this pattern for a key.
+_PRIVATE_KEY = re.compile(
+    r"-{4,5} ?BEGIN [A-Z0-9 ]{0,40}PRIVATE[ ]KEY ?-{4,5}"
+    r".*?(?:-{4,5} ?END [A-Z0-9 ]{0,40}PRIVATE[ ]KEY ?-{4,5}|\Z)",
+    re.DOTALL,
+)
+_SHAPES = (
+    re.compile(r"""(?P<head>\bbearer(?:[ \t]++|%20|\+))(?P<value>[^\s"',;&]++)""", re.IGNORECASE),
+    # Prose such as "Basic settings" has no digit, capital or padding in the second word.
+    re.compile(r"(?P<head>\bBasic[ \t]++)(?P<value>(?=[a-z]*+[A-Z0-9+/=])[A-Za-z0-9+/_-]{4,}+=*+)"),
+    # How http.cookiejar, and so httpx, prints a cookie.
+    re.compile(r"(?P<head><Cookie )(?P<value>[^>]++)"),
+)
+
+
+def is_secret_name(name: str) -> bool:
+    """Tell whether the value under this key, parameter or header is a secret by its name."""
+    if not _SECRET_NAME.search(name):
+        return False
+    lowered = name.lower()
+    return not (
+        lowered in _NOT_SECRET
+        or lowered.rpartition(".")[2] in _NOT_SECRET
+        or _EXCEPTION_NAME.fullmatch(name)
+    )
+
+
+@dataclass(frozen=True)
+class _Registry:
+    """What is registered at one moment. It is replaced as a whole, so readers need no lock."""
+
+    accounts: Mapping[str, str]  # every form of every value, and the account it belongs to
+    values: Mapping[str, str]
+    forms: tuple[str, ...]  # the longest first, so that no value hides a longer one
+    marker: str  # the pattern of a marker, which must stay as it is
+    marked: re.Pattern[str]  # nothing but a marker, perhaps after an authorization scheme
+
+
+def _build(accounts: Mapping[str, str], values: Mapping[str, str]) -> _Registry:
+    names = "|".join(re.escape(name) for name in sorted(set(accounts.values())))
+    marker = rf"\[REDACTED(?::(?:{names}))?\]" if names else r"\[REDACTED\]"
+    return _Registry(
+        accounts,
+        values,
+        tuple(sorted(accounts, key=len, reverse=True)),
+        marker,
+        re.compile(rf"(?:(?i:bearer|basic) )?{marker}[\s,;)}}\]]*"),
+    )
+
+
+class Redactor:
+    """Removes secrets from text and from data.
+
+    ``register`` is the read hook of a ``SecretStore``. A replaced value stays registered, since
+    it can still turn up in an old message.
+
+    There is one method for each type of sink, listed in ``SINKS``. All of them accept any value
+    and return JSON-like data; an object of another type becomes its redacted text.
+    """
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._registry = _build({}, {})
+
+    def __repr__(self) -> str:
+        return f"<Redactor: {len(self._registry.values)} values>"
+
+    def register(self, account: str, value: str) -> None:
+        """Remove this value, and every derived form of it, from now on."""
+        if not value or value in self._registry.values:
+            return
+        with self._lock:
+            old = self._registry
+            accounts = dict(old.accounts)
+            for secret in (value, *_cookie_parts(value)):
+                for form in _forms(secret):
+                    accounts.setdefault(form, account)
+            self._registry = _build(accounts, {**old.values, value: account})
+
+    # The sinks.
+
+    def log(self, value: object) -> object:
+        return self.redact(value)
+
+    def event(self, value: object) -> object:
+        return self.redact(value)
+
+    def alert(self, value: object) -> object:
+        return self.redact(value)
+
+    def api_response(self, value: object) -> object:
+        return self.redact(value)
+
+    def cli_output(self, value: object) -> object:
+        return self.redact(value)
+
+    def mcp_output(self, value: object) -> object:
+        return self.redact(value)
+
+    def fixture(self, value: object) -> object:
+        return self.redact(value)
+
+    def error_message(self, value: object) -> str:
+        """Return a summary of an error or an upstream body, at most 300 characters long."""
+        # Data first, while its keys are known and its text is not yet escaped by a repr.
+        text = self._text(self.redact(value))
+        if len(text) <= MAX_ERROR_LENGTH:
+            return text
+        # Not through a marker: half of one would be redacted again, and grow, at the next sink.
+        start = text.rfind("[REDACTED", 0, MAX_ERROR_LENGTH + len("[REDACTED") - 1)
+        if start >= 0 and text.find("]", start) >= MAX_ERROR_LENGTH:
+            return text[:start]
+        return text[:MAX_ERROR_LENGTH]
+
+    # The work.
+
+    def redact(self, value: object) -> object:
+        """Return a redacted copy of nested data."""
+        return self._data(value, ())
+
+    def text(self, text: str) -> str:
+        """Return the text without registered values, values of secret names and known shapes."""
+        registry = self._registry
+
+        def registered(match: re.Match[str]) -> str:
+            account = registry.accounts.get(match[0])
+            return match[0] if account is None else f"[REDACTED:{account}]"
+
+        def shaped(match: re.Match[str]) -> str:
+            if registry.marked.fullmatch(match["value"]):
+                return match[0]
+            return match["head"] + REDACTED
+
+        # A pattern of every form would be slow to compile and slow on long text.
+        if found := [re.escape(form) for form in registry.forms if form in text]:
+            text = re.sub("|".join([registry.marker, *found]), registered, text)
+        text = _PRIVATE_KEY.sub(REDACTED, text)
+        text = "".join(_scrub_keys(text, registry.marked))
+        for shape in _SHAPES:
+            text = shape.sub(shaped, text)
+        return text
+
+    def _data(self, value: object, parents: tuple[int, ...]) -> object:
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, int | float):
+            try:
+                shown = str(value)
+            except ValueError:  # too many digits, which would fail again in the sink
+                return _without_text(value)
+            clean = self.text(shown)
+            return value if clean == shown else clean
+        if not isinstance(value, Mapping | list | tuple | AbstractSet):
+            return self.text(_to_text(value))
+        if id(value) in parents or len(parents) >= _MAX_DEPTH:
+            return REDACTED
+        parents = (*parents, id(value))
+        if isinstance(value, Mapping):
+            return {
+                self._name(name): self._named(_to_text(name), item, parents)
+                for name, item in value.items()
+            }
+        if isinstance(value, tuple):
+            # Headers often come as pairs.
+            if len(value) == 2 and isinstance(value[0], str | bytes):
+                name = _to_text(value[0])
+                return (self.text(name), self._named(name, value[1], parents))
+            return tuple(self._data(item, parents) for item in value)
+        return [self._data(item, parents) for item in value]
+
+    def _name(self, name: object) -> object:
+        return self._data(name, ()) if name is None or isinstance(name, int) else self._text(name)
+
+    def _text(self, value: object) -> str:
+        return self.text(_to_text(value))
+
+    def _named(self, name: str, value: object, parents: tuple[int, ...]) -> object:
+        """Redact a value that stands under a name."""
+        if value is None or isinstance(value, bool) or not is_secret_name(name):
+            return self._data(value, parents)
+        if isinstance(value, str | bytes | bytearray):
+            clean = self._text(value)
+            if not clean or self._registry.marked.fullmatch(clean):
+                return clean  # which says more than the plain marker
+        return REDACTED
+
+
+SINKS: Mapping[str, Callable[[Redactor, object], object]] = MappingProxyType(
+    {
+        "log": Redactor.log,
+        "event": Redactor.event,
+        "alert": Redactor.alert,
+        "api_response": Redactor.api_response,
+        "cli_output": Redactor.cli_output,
+        "mcp_output": Redactor.mcp_output,
+        "error_message": Redactor.error_message,
+        "fixture": Redactor.fixture,
+    }
+)
+"""Every type of sink of NFR-2.60. A new one belongs here, so that AT-PLAT-55 covers it."""
+
+
+def _to_text(value: object) -> str:
+    """Return the text of any value. An object whose ``str`` fails gives its type."""
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, memoryview):
+        value = value.tobytes()
+    if isinstance(value, bytes | bytearray):
+        return value.decode(errors="backslashreplace")
+    try:
+        return str(value)
+    except Exception:  # whatever a foreign __str__ raises
+        return _without_text(value)
+
+
+def _without_text(value: object) -> str:
+    return f"<{type(value).__name__} without text>"
+
+
+def _cookie_parts(value: str) -> Iterator[str]:
+    """Yield the values of a cookie string that are long enough to be secrets."""
+    for pair in re.split(r"[;\r\n]", value):
+        name, _, part = pair.partition("=")
+        if name.strip().lower() in _COOKIE_ATTRIBUTES:
+            continue
+        part = part.strip().strip('"')
+        for form in {part, unquote(part)}:
+            if len(form) >= _MIN_COOKIE_PART:
+                yield form
+
+
+def _forms(value: str) -> set[str]:
+    """Return the value and every encoding of it that the redactor knows."""
+    data = value.encode(errors="surrogatepass")
+    encoded = {b64encode(data).decode(), urlsafe_b64encode(data).decode()}
+    forms = {value, data.hex(), data.hex().upper(), *encoded}
+    forms |= {form.rstrip("=") for form in encoded}
+    # Encoders differ in which characters they leave alone, in the case of the digits and in "+".
+    for source in (data, *(form.encode() for form in encoded)):
+        for safe in ("", "/", "!'()*", "!$&'()*+,;=:/?@"):
+            percent = quote(source, safe=safe)
+            lower = re.sub("%..", lambda match: match[0].lower(), percent)
+            forms |= {percent, lower, percent.replace("%20", "+"), lower.replace("%20", "+")}
+    # The value inside the repr of bytes, and inside a JSON string or a repr, once or twice. The
+    # added quotes make repr escape both kinds.
+    escaped = {value, repr(data)[2:-1], repr(b"'\"" + data)[5:-1]}
+    for _ in range(2):
+        for text in tuple(escaped):
+            escaped |= {json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1]}
+            escaped |= {repr(text)[1:-1], repr("'\"" + text)[4:-1]}
+    return forms | escaped
+
+
+def _scrub_keys(text: str, marked: re.Pattern[str]) -> Iterator[str]:
+    """Yield the text in pieces, with the value of each secret name replaced."""
+    done = 0
+    position = 0
+    while match := _KEY.search(text, position):
+        position = match.end()
+        if not is_secret_name(match["name"]):
+            continue
+        if match["pair"] and not _PAIR_START.search(
+            text[max(0, match.start() - 3) : match.start()]
+        ):
+            continue
+        start, end = _value_span(text, position, match["name"], marked)
+        position = max(position, end)
+        if start == end or marked.fullmatch(text, start, end):
+            continue
+        yield text[done:start]
+        yield REDACTED
+        done = end
+    yield text[done:]
+
+
+def _value_span(text: str, position: int, name: str, marked: re.Pattern[str]) -> tuple[int, int]:
+    """Return where the value that starts here begins and ends, without its quotes."""
+    if _NO_VALUE.match(text, position):
+        return position, position
+    if quoted := _QUOTED.match(text, position):
+        return quoted.span(quoted.lastgroup or 0)
+    if escaped := _ESCAPED_QUOTED.match(text, position):
+        return escaped.span("body")
+    if _WHOLE_LINE_NAME.search(name):
+        value = _LINE.match(text, position)
+    elif text[position : position + 1] in tuple("[{(") and not marked.match(text, position):
+        return position, _closing_bracket(text, position)
+    else:
+        value = _UNQUOTED.match(text, position)
+    return position, value.end() if value else position
+
+
+def _closing_bracket(text: str, position: int) -> int:
+    """Return the end of the bracket that opens here, or of the text if it never closes."""
+    depth = 0
+    for token in _BRACKET_TOKEN.finditer(text, position):
+        if token[0] in ("[", "{", "("):
+            depth += 1
+        elif token[0] in ("]", "}", ")"):
+            depth -= 1
+            if depth == 0:
+                return token.end()
+    return len(text)
