@@ -46,7 +46,7 @@ Confirmations (ADR 0007, no exception for migration): `cutover`, `cutover --rehe
 | `system.py` | `SystemRunner` protocol: `launchctl`, `lsof`, `ps`, `ssh-keygen`, `plistlib` reads; argument lists only, never a shell; a fake for tests |
 | `locate.py` | v1 root, runtime, live database and log file detection |
 | `v1schema.py` | the v1 migration names 001 to 019 and the table shapes after each one, copied from `backend/migrations/` of the v1 repository |
-| `plan.py` | preflight checks PL-01 to PL-20 |
+| `plan.py` | preflight checks PL-01 to PL-21 |
 | `snapshot.py` | consistent snapshot (section 3) |
 | `macs.py`, `timeparse.py` | MAC normalization; tolerant timestamp parsing |
 | `tables.py` | per-table mappers and `V1_DEVICE_TYPE_MAP` |
@@ -65,7 +65,7 @@ Only `cli/commands/migrate.py` imports this package (spec 2.1). The running serv
 
 | Path | Content |
 |---|---|
-| `$MIG/state.json` | phase, recorded owner inputs, pointers to the latest report of each step, rehearsal and cutover records |
+| `$MIG/state.json` | phase, recorded owner inputs, pointers to the latest report of each step, rehearsal and cutover records, the record of v1's agents (section 8.2 step 4) |
 | `$MIG/plan.json` | latest plan report (no secret values) |
 | `$MIG/snapshots/v1-<UTC yyyymmddThhmmssZ>.db` and `.manifest.json` | scrubbed snapshot (no `app_settings` rows) and its manifest |
 | `$MIG/reports/<step>-<run or date>.json` and `.txt` | reports of every step |
@@ -147,7 +147,7 @@ The plan takes an in-memory snapshot (section 3.2, destination `:memory:`) and r
 | Check | What | How (read-only) | Blocking when |
 |---|---|---|---|
 | PL-01 | v1 root | `$V1` (or `--v1-root`) contains `app/backend/main.py`, the SQL files of `app/backend/migrations/` and `data/` | missing |
-| PL-02 | v1 runtime | read `~/Library/LaunchAgents/com.homesentinel.backend.plist` and, if present, `com.homesentinel.watchdog.plist` and `com.homesentinel.frontend.plist` with `plistlib`. v1 installs the backend and the watchdog today; only an older install has the frontend agent. The agents found are recorded in `plan.json` as `labels`, and sections 8 to 10 act only on those (Label, ProgramArguments, WorkingDirectory, names of EnvironmentVariables, and the `DB_PATH` value, which is a path); `launchctl print gui/<uid>/<label>` for state and PID; `ps -axo pid=,ppid=,command=` for processes running `backend/main.py` or the Vite server on port 2026. Result: `launchd` (the backend PID belongs to the launchd job), `unmanaged` (a backend process outside launchd; its PID, working directory and command name are recorded) or `stopped` | two backend processes |
+| PL-02 | v1 runtime | read `~/Library/LaunchAgents/com.homesentinel.backend.plist` and, if present, `com.homesentinel.watchdog.plist` and `com.homesentinel.frontend.plist` with `plistlib` (Label, ProgramArguments, WorkingDirectory, names of EnvironmentVariables, and the `DB_PATH` value, which is a path); `launchctl print gui/<uid>/<label>` for state and PID; `ps -axo pid=,ppid=,command=` for processes running `backend/main.py` or the Vite server on port 2026. Result: `launchd` (the backend PID belongs to the launchd job), `unmanaged` (a backend process outside launchd; its PID, working directory and command name are recorded) or `stopped`. v1 installs the backend and the watchdog today; only an older install has the frontend agent. The agents found are recorded in `plan.json` as `labels`, and sections 8 to 10 act only on those | two backend processes |
 | PL-03 | live database | candidates: `$V1/data/homesentinel.db`, each plist `DB_PATH`, and `--v1-db`. For each: existence, size and mtime of the database and its `-wal`; `lsof -nP -Fpn -- <db> <db>-wal` for holders. `live` = held by a v1 backend PID. If no candidate is held (v1 stopped), the newest by WAL or database mtime is chosen with a warning. A plist `DB_PATH` that differs from the live file is a warning | two live candidates (`two_live_databases`); none exists |
 | PL-04 | schema | `SELECT name FROM migrations ORDER BY id` equals the first n names of the list in `v1schema.py` (001 to 019), so any v1 schema up to 019 is accepted. Every table and column of that version exists (`PRAGMA table_info`); those that a later migration adds count as empty. Extra columns, and tables that section 4 does not name, are warnings listed by name | a migration newer than 019; a name that differs or is skipped; a missing table or column of the recorded version |
 | PL-05 | row counts | row counts per table, listed in the plan so that the import report can be compared with them | never |
@@ -166,6 +166,7 @@ The plan takes an in-memory snapshot (section 3.2, destination `:memory:`) and r
 | PL-18 | v2 state | `HS_HOME` exists with modes of spec 8.8; service installed (`com.homesentinel.v2`); `runtime.mode = "shadow"`; schema includes `0002_v1_migration`; `platform/fingerprint_key` present | any |
 | PL-19 | v1 logs | paths of the files in `~/Library/Logs/HomeSentinel/`, for the Deco lockout check (section 6.3) | never |
 | PL-20 | polling interval | v1 interval (the larger of `polling_config.polling_interval_seconds` and `POLLING_INTERVAL_SECONDS`, where an unset variable counts as 60) versus effective `presence.interval_s` | never (a shorter v2 interval is reported; import sets it, section 4.6) |
+| PL-21 | HiBoost switch | `HIBOOST_ENABLED` in the environment v1 runs with (sources 1 and 2 of section 5.2; `.env` does not count, because v1 does not load it) versus `integrations.hiboost.enabled` in v2. v1 has HiBoost on unless the value, trimmed and in lower case, is `0`, `false`, `no` or `off`, so an unset variable counts as on. On in v1 and off in v2 is a warning, `hiboost_off_in_v2`: v1's booster history would go to an archive file instead of the HiBoost table (section 4) | never |
 
 `plan.json` shape (abridged):
 
@@ -193,7 +194,7 @@ The plan takes an in-memory snapshot (section 3.2, destination `:memory:`) and r
 | `shm` | not copied, not needed | copying it is pointless: it is a rebuildable index of the WAL; a stale copy can only force recovery |
 | Failure modes | `SQLITE_BUSY` only during another connection's WAL recovery; a long-running read holds back v1's checkpoint for its duration | partial copy if v1 was not really stopped; copying the database without its WAL loses commits and can be inconsistent after a partial checkpoint |
 
-**Decision.** Default is A. The fallback (`--pause-v1`, offered when A fails twice) is "pause and read": stop v1's agents as in section 8.2 step 4, confirm with `lsof` that no process holds the database, run A against the quiescent file, then start v1 again as in section 9 step 3. Cutover step 5 and retirement read the same way, because v1 is already stopped there. Copying v1's files is never done.
+**Decision.** Default is A. The fallback (`--pause-v1`, offered when A fails twice) is "pause and read": stop v1's agents as in section 8.2 step 4, confirm with `lsof` that no process holds the database, run A against the quiescent file, then start v1 again as in section 9 step 3. The pause writes the same record of v1's agents to `state.json` before it stops anything, starts only the agents that were loaded, and removes the record once v1 runs again. Cutover step 5 and retirement read the same way, because v1 is already stopped there. Copying v1's files is never done.
 
 ### 3.2 Procedure
 
@@ -348,7 +349,7 @@ Values with mutability `api` or `command` (spec 9.2) become database overrides w
 | `DECO_MODE`, deco record mode | none | `cloud` is a finding; v2 stays local (`deco.cloud_fallback_enabled = false`) |
 | `RETENTION_CLEANUP_HOUR`, `LOCAL_SERVICE_POLL_INTERVAL_SECONDS`, `BACKEND_PORT`, `CORS_ORIGINS`, `HOMESENTINEL_SERVICE_CONTROLS_ENABLED`, `HOMESENTINEL_API_KEY`, `HOMESENTINEL_HOST`, `HOMESENTINEL_UI_PORT`, `HOMESENTINEL_FRONTEND_HOST`, `HOMESENTINEL_PROXY_TARGET`, `HOMESENTINEL_ALLOW_INSECURE_BIND`, `LOG_LEVEL` | none | listed as not carried, with the reason (PRD 2.4) |
 | `DB_PATH` | none | used only to find v1's database (PL-03) |
-| `HIBOOST_ENABLED` | none | not carried: v2 keeps its own `integrations.hiboost.enabled`. v1 has HiBoost on unless the value is `0`, `false`, `no` or `off`. If v1 has it on and v2 has it off, the plan reports a finding that does not block, so that the owner can decide before the import |
+| `HIBOOST_ENABLED` | none | not carried: v2 keeps its own `integrations.hiboost.enabled`. PL-21 warns when v1 has HiBoost on and v2 has it off, so that the owner can decide before the import |
 | `HIBOOST_POLL_INTERVAL` | `integrations.hiboost.poll_interval_s` | only while HiBoost is on; clamped to the spec range. The import never changes `integrations.hiboost.enabled` |
 | `HIBOOST_API_URL` | none | not carried: the integration uses its own default (technical spec 4.11) |
 | `ALARM_COM_*` non-secret values | none | not carried: no home security setting exists in v2.0 (scope change 1) |
@@ -579,11 +580,11 @@ Durations are targets; each step has a timeout of twice its target, and a timeou
 | 1 | Audit `migration.cutover` outcome `requested`; insert a `v1_migration_runs` row | | | 0 |
 | 2 | Online backup of v2 (`pre-cutover-<ts>.db`) | backup verified | none | 1 min |
 | 3 | Credential re-sync (section 5.7) | read-back fingerprints | none (v1 unchanged) | 1 min |
-| 4 | Stop v1: for each label the plan recorded, in the order `com.homesentinel.watchdog`, `com.homesentinel.frontend`, `com.homesentinel.backend`: `launchctl disable gui/<uid>/<label>` (persists across logins, stored by launchd, not in v1's files) then, if `launchctl print` shows it loaded, `launchctl bootout gui/<uid>/<label>`. The labels that were loaded are recorded for the undo. Unmanaged: the owner stops it and confirms. **Monitoring gap starts.** | no v1 process holds the database (`lsof`) within 30 s; the backend PID is gone | for each recorded label in reverse order: `launchctl enable`, then, if it was loaded, `launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/<label>.plist`; wait for v1 health (section 9) before the watchdog, which starts last | 1 min |
+| 4 | Stop v1: first write the record of v1's agents to `state.json`: the cutover time and, for each label the plan recorded, its plist path and whether `launchctl print` shows it loaded (unmanaged: the working directory and command name). A record left by an interrupted cutover is kept, not overwritten. Then, for each label, in the order `com.homesentinel.watchdog`, `com.homesentinel.frontend`, `com.homesentinel.backend`: `launchctl disable gui/<uid>/<label>` (persists across logins, stored by launchd, not in v1's files) then, if it is loaded, `launchctl bootout gui/<uid>/<label>`. Unmanaged: the owner stops it and confirms. **Monitoring gap starts.** | no v1 process holds the database (`lsof`) within 30 s; the backend PID is gone | for each recorded label in reverse order: `launchctl enable`, then, if it was loaded, `launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/<label>.plist`; wait for v1 health (section 9) before the watchdog, which starts last | 1 min |
 | 5 | Final incremental import from a snapshot of the now quiescent database (section 3.2 step 1) | import report balanced (exit 11 is a failure) | none (v2-only data) | 2 min |
 | 6 | Switch v2: stop the service, write overrides `runtime.mode = "primary"` and `deco.enabled = true`, start the service | `/api/v1/status` mode `primary`; within 6 minutes one `mesh.poll` ok (one Deco login, Mesh FR-16.13) and one `presence.cycle` ok | write the shadow values back and restart | 6 min |
 | 7 | Check v2: `hs status --json`, `hs integrations test router` and, if HiBoost is enabled, one `hs integrations test hiboost` | database healthy, the health of the router, the Deco and, if enabled, HiBoost `ok`, no job overdue | none | 1 min |
-| 8 | Audit `migration.cutover` outcome `ok` with step timings; `state.json` phase `cut_over` with the record rollback needs (labels, plist paths, cutover time) | | | 0 |
+| 8 | Audit `migration.cutover` outcome `ok` with step timings; `state.json` phase `cut_over`; the record of step 4 stays for rollback | | | 0 |
 
 Budget: about 12 minutes, at most 30 minutes. The monitoring gap runs from step 4 to the first successful `presence.cycle` in step 6 and is at most 10 minutes (PRD FR-40.6). Every step writes `migration.cutover_step` audit entries (`requested`, then `ok` or `failed`). No step contacts a cloud service, except HiBoost's from step 6 on when that integration is enabled.
 
@@ -601,8 +602,8 @@ Preconditions: phase `cut_over`, or a cutover in progress; interactive TTY; the 
 |---|---|---|---|
 | 1 | Audit `migration.rollback` outcome `requested` | | 0 |
 | 2 | Stop v2 (`hs service stop`); write overrides `runtime.mode = "shadow"`, `deco.enabled = false` | service stopped | 1 min |
-| 3 | Start v1: `launchctl enable gui/<uid>/<label>` then `launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/<label>.plist`, for the labels recorded at cutover: the backend, then the frontend if v1 has that agent, then the watchdog once the health check passes. Unmanaged: the command shows the recorded working directory and command name and waits for the owner | `GET https://127.0.0.1:8443/api/health`, or the same address over plain HTTP, returns 200 within 60 s. v1 serves HTTP when it has no certificate; its self-signed certificate is accepted for this check only; the v1 database mtime advances within two polling intervals | 3 min |
-| 4 | Delta report and audit outcome `ok`; `state.json` phase `rolled_back`. With `--keep-v2-shadow`, start v2 again in shadow mode | | 0 |
+| 3 | Start v1 from the record of cutover step 4, which also exists when the cutover was interrupted (no record means that v1 was never stopped, and this step does nothing). For the backend, then the frontend, then, once the health check passes, the watchdog: `launchctl enable gui/<uid>/<label>` for every recorded label, then `launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/<label>.plist` only for a label that the record shows as loaded and that is not loaded now. An agent that was installed but not loaded before cutover stays stopped. Unmanaged: the command shows the recorded working directory and command name and waits for the owner | `GET https://127.0.0.1:8443/api/health`, or the same address over plain HTTP, returns 200 within 60 s. v1 serves HTTP when it has no certificate; its self-signed certificate is accepted for this check only; the v1 database mtime advances within two polling intervals | 3 min |
+| 4 | Delta report and audit outcome `ok`; `state.json` phase `rolled_back`; the record of v1's agents is removed. With `--keep-v2-shadow`, start v2 again in shadow mode | | 0 |
 
 Budget: under 10 minutes (AT-MIG-29).
 
@@ -667,7 +668,7 @@ Scenarios (`fixtures/v1/scenarios/<name>.json`, generator parameters only):
 
 | File | Covers |
 |---|---|
-| `test_importer_plan.py` | PL-01 to PL-20 on every scenario; per-table naive-time decision and the misfit-table finding (AT-MIG-38); `two_live_dbs` blocks (AT-MIG-02); a migration newer than 019 or a skipped one blocks (AT-MIG-13); schemas 001, 001 to 012 and 001 to 019 are accepted (AT-MIG-54); `plan.json` contains no canary |
+| `test_importer_plan.py` | PL-01 to PL-21 on every scenario; PL-21 with `HIBOOST_ENABLED` unset, `0`, `false`, `no` and `off`, each with HiBoost on and off in v2: a warning only when it is unset and v2 has HiBoost off; per-table naive-time decision and the misfit-table finding (AT-MIG-38); `two_live_dbs` blocks (AT-MIG-02); a migration newer than 019 or a skipped one blocks (AT-MIG-13); schemas 001, 001 to 012 and 001 to 019 are accepted (AT-MIG-54); `plan.json` contains no canary |
 | `test_importer_snapshot.py` | a writer thread committing every 100 ms during the snapshot; every row committed before the start is present; integrity ok; zero `app_settings` rows in the file and no canary in its bytes; v1 database and WAL byte-identical before and after with the writer paused (AT-MIG-03); `immutable` path for a stopped v1 creates no `-wal` or `-shm` |
 | `test_importer_devices.py`, `test_importer_history.py` | device mapping, duplicate MACs (AT-MIG-06), types and tags (AT-MIG-39), three-way merge (AT-MIG-07), IP history and rejects (AT-MIG-05), counts and checksums (AT-MIG-04), randomized share (presence FR-3.6), Deco names into `deco_client_names` and the sync baseline (AT-ALX-30), v1 Alexa data left out and reported (AT-MIG-41, AT-MIG-42) |
 | `test_importer_events_alerts.py` | type mapping, `imported = 1` and negative ids, no bus publication with a stream client attached, every imported alert closed, `device_reconnected`, detectors ignore imported rows (AT-MIG-08) |
@@ -687,7 +688,7 @@ Scenarios (`fixtures/v1/scenarios/<name>.json`, generator parameters only):
 | `test_parity_rows.py` | JUnit parsing, `no_test`, live checks; cutover refuses on a red row (AT-MIG-25) |
 | `test_cutover_steps.py` | order, Deco only after the v1-stopped check (AT-MESH-25, AT-MIG-26), rehearsal required (AT-MIG-31) |
 | `test_cutover_failure.py` | failure injected at each step reverses completed steps (AT-MIG-27) |
-| `test_cutover_rollback.py` | rollback steps, delta report, timing (AT-MIG-29); re-cutover after rollback (AT-MIG-30) |
+| `test_cutover_rollback.py` | rollback steps, delta report, timing; a frontend agent that was installed but not loaded stays stopped after a rollback, a rehearsal and `snapshot --pause-v1`; a cutover killed after step 4, and one failed with `--no-auto-rollback`, can be rolled back (AT-MIG-29); re-cutover after rollback (AT-MIG-30) |
 | `test_cutover_pin.py` | cutover, rehearsal, rollback and the Deco check refuse without the PIN and during a lockout (AT-MIG-36) |
 | `test_cutover_retire.py` | preconditions and per-step confirmation, archive has zero `app_settings` rows (AT-MIG-32) |
 | `test_cutover_end_to_end.py` | plan to cutover with an answer file holding only the PRD section 1 confirmations; any prompt for a secret fails the test (AT-MIG-33) |

@@ -31,7 +31,8 @@ This PRD owns the page list, navigation, layout, live update behavior, confirmat
 
 - **Orphaned pages.** Some pages and components are reached only by tests: device naming, event log, Deco nodes, the Wi-Fi config editor, the QoS view, device search and the device alert component.
 - **No router.** One URL for everything; the current page is held in state and hidden pages stay mounted. No deep links, no back button.
-- **Controls that do nothing:** "optimize network" and Wi-Fi config writes.
+- **Controls that do nothing:** "optimize network".
+- **Unproven control:** the Wi-Fi name and password write has not been proven on the real device and is not checked by reading it back.
 - **No frontend test runner.**
 - Some components call `fetch('/api/...')` directly instead of the shared API client.
 - Mobile behavior, accessibility and first-load time have not been measured.
