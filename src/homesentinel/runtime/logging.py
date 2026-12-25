@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import traceback
@@ -19,7 +20,7 @@ from contextvars import ContextVar
 from io import TextIOWrapper
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from types import TracebackType
+from types import MappingProxyType, TracebackType
 from typing import Any, Literal
 
 from homesentinel.ids import new_ulid
@@ -45,6 +46,24 @@ EXTRA_FIELDS = (
 _ERROR_FIELDS = ("error_type", "error", "traceback", "stack")
 _PACKAGE = "homesentinel."
 _QUIET_LOGGERS = ("httpcore", "httpx")  # they log raw URLs and headers below `warning`
+
+# The text that is logged for an adapter error, by its code. The first eight are the reason codes of
+# spec 4.4. An adapter with a new code adds its sentence here; until then the sentence is generic.
+ERROR_SUMMARIES: Mapping[str, str] = MappingProxyType(
+    {
+        "secret_missing": "a required Keychain item is missing",
+        "construct_error": "the adapter could not be built",
+        "host_key_mismatch": "the host key is not the pinned one",
+        "key_rejected": "the SSH key was refused",
+        "key_permissions": "the SSH key file can be read by others",
+        "lockout_guard": "logins are stopped to avoid an account lockout",
+        "response_changed": "the response has an unknown shape",
+        "not_verified": "the capability is not proven on this firmware",
+        "budget_exceeded": "the call budget is used up",
+        "rate_limited": "the vendor asked for fewer calls",
+    }
+)
+_ERROR_CODE = re.compile("[a-z][a-z0-9_]{0,63}")
 
 _PROCESS_ID = new_ulid()  # the correlation id of whatever belongs to no request or job
 _correlation_id: ContextVar[str] = ContextVar("correlation_id", default=_PROCESS_ID)
@@ -230,33 +249,34 @@ def log_adapter_error(
     logger: logging.Logger,
     redactor: Redactor,
     code: str,
-    summary: str,
+    body: object = None,
     *,
     integration: str,
-    body: str | bytes | None = None,
+    status: int | None = None,
     level: int = logging.WARNING,
 ) -> None:
     """Log a failure of an adapter as its code and a redacted summary of at most 300 characters.
 
-    ``summary`` is a sentence that the adapter wrote, without any part of the response in it. The
-    upstream answer goes in ``body``, of which only the size is logged. A summary that is itself
-    a body, or repeats the whole body, is not logged either.
+    There is no parameter for free text, because nothing can tell a sentence of the adapter from
+    one of the vendor. The summary comes from ``ERROR_SUMMARIES``. ``status`` is the HTTP status.
+    ``body`` is the upstream answer in any form, of which at most the size is logged. A ``code``
+    that does not look like one is not logged either.
     """
-    message = "adapter call failed"
-    if isinstance(summary, str) and not summary.lstrip().startswith(("{", "[", "<")):
-        message = summary
-    elif body is None and isinstance(summary, str | bytes):
-        body = summary
-    if body:
-        data = body.encode(errors="replace") if isinstance(body, str) else bytes(body)
-        text = data.decode(errors="backslashreplace")
-        if text in message or repr(text)[1:-1] in message:
-            message = "adapter call failed"
-        message = f"response body of {len(data)} bytes not logged: {message}"
+    if not (isinstance(code, str) and _ERROR_CODE.fullmatch(code)):
+        code = "invalid_code"
+    summary = ERROR_SUMMARIES.get(code, "adapter call failed")
+    if isinstance(status, int) and 100 <= status <= 599:
+        summary += f" (status {int(status)})"
+    if isinstance(body, str):
+        body = body.encode(errors="replace")
+    if isinstance(body, bytes | bytearray):
+        summary += f"; response body of {len(body)} bytes not logged"
+    elif body is not None:
+        summary += "; response body not logged"
     logger.log(
         level,
         "%s",
-        redactor.error_message(message),
+        redactor.error_message(summary),
         extra={"code": code, "integration": integration},
     )
 

@@ -106,6 +106,35 @@ SHAPES = {
     "encoded brackets": "user%5Bpassword%5D=HSCANARY123",
     "encoded nested query": "next=%2Fx%3Fa%3D1%26t%6Fken%3DHSCANARY123",
     "encoded cookie name": "co%6Fkie: a=HSCANARY1; b=HSCANARY2",
+    **{
+        f"parameter name with {mark}": f"https://router.test/?password{mark}hint=HSCANARY123&x=1"
+        for mark in (
+            *(f"%{code:02X}" for code in (0, *range(0x20, 0x30), *range(0x3A, 0x41), 0x5B, 0x5D)),
+            *("%7B", "%7e", "%C3%BC", "%2520", "%", *"+/!*'(),;:@$~?[]|."),
+        )
+    },
+    "encoded slash in a name": "?token%2Fvalue=HSCANARY123",
+    "form with a space in the name": "password+hint=HSCANARY123&x=1",
+    "later parameter": "a=1&my+token/value=HSCANARY123",
+    "exempt name with more": "?ssid%20hint=HSCANARY123",
+    "index after a name": "filter[token][0]=HSCANARY123",
+    "encoded query with a slash": "next=%2Fx%3Ftoken/value%3DHSCANARY123",
+    "encoded query with a space": "next=%2Fx%3Fpassword%2520hint%3DHSCANARY123",
+    "encoded json": "q=%7B%22password%22%3A%22HSCANARY123%22%7D",
+    "encoded space in a json name": '{"password%20hint": "HSCANARY123"}',
+    **{
+        f"{scheme} after {mark!r}": f"token=abc{mark}{scheme} HSCANARY123"
+        for mark in (",", ";", "|", "%3B")
+        for scheme in ("Bearer", "bearer", "Basic", "basic", "Negotiate")
+    },
+    "scheme in a query value": "https://router.test/?token+x=abc;Bearer HSCANARY123",
+    "two schemes after a value": "token=abc;Bearer HSCANARY1,Basic HSCANARY2",
+    "quoted credential after a value": 'token=abc;Bearer "HSCANARY1 HSCANARY2"',
+    "digest after a value": 'token=abc,Digest username="HSCANARY1", response="HSCANARY2"',
+    "cookie object after a value": "token=abc;<Cookie lang=HSCANARY for router.test/>",
+    "cookie header after a value": "token=abc;Cookie: a=HSCANARY1; b=HSCANARY2",
+    "key after a value": "token=abc,password: HSCANARY123",
+    "spaced key after a value": "token=abc;password = HSCANARY123",
     "prefix of an exempt name": "password.ssid=HSCANARY123",
     "exception name as a parameter": "a=1&TokenError=HSCANARY123",
     "exception name in json": json.dumps({"TokenError": "HSCANARY123"}),
@@ -314,6 +343,10 @@ def test_a_registered_number_is_found_in_a_number() -> None:
         '{"ping_ms": 12.5, "ssid": "home"}',
         "password=",
         'password=""',
+        "http://router.test/session?x=1&amp;ping_ms=5",
+        "next=%2Fx%3Fping_ms%3D5",
+        "TokenBucket(rate=5, ssid='home')",
+        "mode=token,count=5",
     ],
 )
 def test_harmless_text_is_unchanged(text: str) -> None:
@@ -329,6 +362,15 @@ def test_what_follows_a_value_is_kept() -> None:
         "b": 2,
     }
     assert redactor.text("Cookie: a=b\r\nHost: h") == "Cookie: [REDACTED]\r\nHost: h"
+
+
+def test_what_follows_a_credential_after_a_value_is_kept() -> None:
+    redactor = Redactor()
+    assert redactor.text("token=abc;Bearer x1 sent") == "token=[REDACTED] sent"
+    assert redactor.text("token=abc sent; password: None") == (
+        "token=[REDACTED] sent; password: None"
+    )
+    assert redactor.text("/?password%20hint=x1&b=2") == "/?password%20hint=[REDACTED]&b=2"
 
 
 def test_input_is_not_changed() -> None:
@@ -386,6 +428,16 @@ LONG = [
     "token=Digest ",
     "<Cookie ",
     "('a', '",
+    "token=a;Bearer ",
+    "a;Bearer ",
+    "a;token: ",
+    "a;<Cookie ",
+    "token+",
+    "a,",
+    "?a",
+    "%3D",
+    "%20",
+    "a(",
     "[REDACTED",
     "HSCANARY ",
     "\x00\xff",

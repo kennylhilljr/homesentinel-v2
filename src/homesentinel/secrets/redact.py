@@ -60,17 +60,25 @@ _EXCEPTION_NAME = re.compile(r"(?:\w+\.)*[A-Z]\w*(?:Error|Exception|Expired)")
 _WHOLE_LINE_NAME = re.compile("cookie|authorization", re.IGNORECASE)
 _COOKIE_ATTRIBUTES = {"domain", "expires", "max-age", "path", "priority", "samesite", "version"}
 
+# A percent escape of any character except ":" and "=", itself perhaps encoded again.
+_ESCAPE = r"%(?!(?:25){0,3}+3[AaDd])[0-9A-Fa-f]{2}"
 # A name and what separates it from its value: `a=`, `"a": `, `\"a\": `, `u[a]=`, `a%3D`, or the
-# comma in `('a', 'value')`, which is how lists of header pairs print. A query string may write
-# any character of a name as a percent escape, itself perhaps encoded again. A name with escapes
-# and no separator matches too, without a group, so that no part of it is searched again.
-_ESCAPED_LETTER = r"%(?:25){0,3}+(?:2[DdEe]|3[0-9]|[46][1-9A-Fa-f]|[57][0-9Aa]|5[Ff])"
+# comma in `('a', 'value')`, which is how lists of header pairs print. A name with escapes and no
+# separator matches too, without a group, so that no part of it is searched again.
 _KEY = re.compile(
-    rf"""(?<![\w.-])(?:(?P<name>(?:[\w.-]++|{_ESCAPED_LETTER})++)"""
-    r"""(?:(?P<separator>(?:%(?:25){0,3}+5[Dd])?+[\\"'\]]{0,8}+[ \t]{0,8}+"""
+    rf"""(?<![\w.-])(?:(?P<name>(?:[\w.-]++|{_ESCAPE})++)"""
+    r"""(?:(?P<separator>[\\"'\]]{0,8}+[ \t]{0,8}+"""
     r"""(?:[:=]=?>?|%(?:25){0,3}+3[AaDd])[ \t]*+)|(?P<pair>["'],[ ]?)(?=b?["']))"""
-    rf"""|[\w.-]*+{_ESCAPED_LETTER}(?:[\w.-]++|{_ESCAPED_LETTER})*+)"""
+    rf"""|[\w.-]*+{_ESCAPE}(?:[\w.-]++|{_ESCAPE})*+)"""
 )
+# Everything in front of an assignment in a query string or form, whatever characters the name has.
+# The text is cut at each assignment and "&", so a run can still have a path before the name.
+_PARAMETER = re.compile(
+    r"""(?P<name>(?:[^\s=&"<>%]++|%(?!(?:25){0,3}+3[AaDd]))++)"""
+    r"""(?P<separator>=++|%(?:25){0,3}+3[AaDd])?+"""
+)
+_CALL = re.compile(r"[\w.]++\((?=[^()]*+\Z)")  # the start of a repr, as in "Token(rate=5"
+_BEFORE_LAST_NAME = re.compile(r"(?:.*[^\w.-])?", re.DOTALL)
 _PAIR_START = re.compile(r"""\(b?["']\Z""")
 _QUOTED = re.compile(
     r"""b?(?:"(?P<double>(?:[^"\\]++|\\.)*+)|'(?P<single>(?:[^'\\]++|\\.)*+))""", re.DOTALL
@@ -81,6 +89,14 @@ _ESCAPED_QUOTED = re.compile(
 )
 # The word before a credential, which must not pass for the whole value. A digest has many parts.
 _SCHEME = re.compile(r"(?:(?:bearer|basic|negotiate|ntlm|token)[ \t]++)++", re.IGNORECASE)
+# What an unquoted value can end with although it belongs to the text after the space.
+_LAST_SCHEME = re.compile(
+    r"(?:(?<![A-Za-z0-9_])|(?<=%[0-9A-Fa-f]{2}))(?:bearer|basic|digest|negotiate|ntlm|token)\Z",
+    re.IGNORECASE,
+)
+_LAST_KEY = re.compile(rf"(?<![\w.%-])(?:[\w.-]++|{_ESCAPE})++(?=[\]:=]*+\Z)")
+_LAST_LENGTH = 200
+_COOKIE_OBJECT = re.compile(r"<Cookie [^>]*+")
 _DIGEST = re.compile(r"digest[ \t][^\r\n]*+", re.IGNORECASE)
 _NO_VALUE = re.compile(r"""(?:None|null|[Tt]rue|[Ff]alse)(?=[\s,;&)}\]"']|\Z)""")
 _UNQUOTED = re.compile(r"""[^\s&"']*+""")
@@ -112,6 +128,17 @@ def is_secret_name(name: str) -> bool:
 
 def _is_unloggable_name(name: str) -> bool:
     return is_secret_name(name) or bool(_CONFIRMATION_NAME.search(_decoded(name)))
+
+
+def _ends_run_with_secret(run: str, secret: NameRule) -> bool:
+    """Judge a name that may have other text before it, such as an encoded path.
+
+    An exempt name stays exempt there, but only as the last name after harmless text.
+    """
+    run = _decoded(run)
+    before = _BEFORE_LAST_NAME.match(run)
+    cut = before.end() if before else 0
+    return secret(run[:cut]) or secret(run[cut:])
 
 
 def _decoded(name: str) -> str:
@@ -237,7 +264,8 @@ class Redactor:
         if found := [re.escape(form) for form in registry.forms if form in text]:
             text = re.sub("|".join([registry.marker, *found]), registered, text)
         text = _PRIVATE_KEY.sub(REDACTED, text)
-        text = "".join(_scrub_keys(text, registry.marked, secret))
+        text = "".join(_scrub(text, _PARAMETER, _is_secret_parameter, registry.marked, secret))
+        text = "".join(_scrub(text, _KEY, _is_secret_key, registry.marked, secret))
         for shape in _SHAPES:
             text = shape.sub(shaped, text)
         if secret is _is_unloggable_name:
@@ -360,19 +388,21 @@ def _forms(value: str) -> set[str]:
     return forms | escaped
 
 
-def _scrub_keys(text: str, marked: re.Pattern[str], secret: NameRule) -> Iterator[str]:
+def _scrub(
+    text: str,
+    pattern: re.Pattern[str],
+    is_secret: Callable[[str, re.Match[str], NameRule], bool],
+    marked: re.Pattern[str],
+    secret: NameRule,
+) -> Iterator[str]:
     """Yield the text in pieces, with the value of each secret name replaced."""
     done = 0
     position = 0
-    while match := _KEY.search(text, position):
+    while match := pattern.search(text, position):
         position = match.end()
-        if not match["name"] or not secret(match["name"]) or _starts_exception(text, match):
+        if not is_secret(text, match, secret):
             continue
-        if match["pair"] and not _PAIR_START.search(
-            text[max(0, match.start() - 3) : match.start()]
-        ):
-            continue
-        start, end = _value_span(text, position, match["name"], marked)
+        start, end = _value_span(text, position, match["name"], marked, secret)
         position = max(position, end)
         if start == end or marked.fullmatch(text, start, end):
             continue
@@ -380,6 +410,32 @@ def _scrub_keys(text: str, marked: re.Pattern[str], secret: NameRule) -> Iterato
         yield REDACTED
         done = end
     yield text[done:]
+
+
+def _is_secret_key(text: str, match: re.Match[str], secret: NameRule) -> bool:
+    if not match["name"] or not _ends_run_with_secret(match["name"], secret):
+        return False
+    if match["pair"]:
+        return bool(_PAIR_START.search(text[max(0, match.start() - 3) : match.start()]))
+    return not _starts_exception(text, match)
+
+
+def _is_secret_parameter(text: str, match: re.Match[str], secret: NameRule) -> bool:
+    """Tell whether an assignment in a query string or form has a secret name."""
+    if not match["separator"]:
+        return False
+    name = match["name"]
+    before = text[max(0, match.start() - 1) : match.start()]
+    if before == "&":
+        return secret(name.removeprefix("amp;"))
+    path, mark, query = name.partition("?")
+    if mark and (not path or "/" in path):
+        return secret(query)
+    if before == "=":  # the run starts with the value of the assignment before it
+        name = re.split("[,;]", name)[-1]
+    if call := _CALL.match(name):
+        name = name[call.end() :]
+    return _ends_run_with_secret(name, secret)
 
 
 def _starts_exception(text: str, match: re.Match[str]) -> bool:
@@ -392,8 +448,43 @@ def _starts_exception(text: str, match: re.Match[str]) -> bool:
     )
 
 
-def _value_span(text: str, position: int, name: str, marked: re.Pattern[str]) -> tuple[int, int]:
-    """Return where the value that starts here begins and ends, without its quotes."""
+def _value_span(
+    text: str, position: int, name: str, marked: re.Pattern[str], secret: NameRule
+) -> tuple[int, int]:
+    """Return where the value that starts here begins and ends, without its quotes.
+
+    An unquoted value ends at a space. If its last word is a scheme or a secret name, as in
+    ``abc;Bearer x``, then what that word announces belongs to the value too. Otherwise the word
+    would go and leave a credential that nothing recognizes.
+    """
+    start, end = _one_value(text, position, name, marked)
+    while start < end and text[end : end + 1] in (" ", "\t"):
+        after = _end_of_announced(text, max(start, end - _LAST_LENGTH), end, marked, secret)
+        if after <= end:
+            break
+        end = after
+    return start, end
+
+
+def _end_of_announced(
+    text: str, start: int, end: int, marked: re.Pattern[str], secret: NameRule
+) -> int:
+    """Return the end of the credential that the last word before ``end`` announces, or 0."""
+    if scheme := _LAST_SCHEME.search(text, start, end):
+        value, after = _one_value(text, scheme.start(), "", marked)
+        if after > end:
+            return after
+    if cookie := _COOKIE_OBJECT.match(text, max(start, end - len("<Cookie"))):
+        return cookie.end()
+    last = _LAST_KEY.search(text, start, end)
+    key = _KEY.match(text, last.start()) if last else None
+    if key and key["separator"] and _ends_run_with_secret(key["name"], secret):
+        value, after = _one_value(text, key.end(), key["name"], marked)
+        return after if after > value else 0
+    return 0
+
+
+def _one_value(text: str, position: int, name: str, marked: re.Pattern[str]) -> tuple[int, int]:
     if _NO_VALUE.match(text, position):
         return position, position
     if quoted := _QUOTED.match(text, position):
@@ -405,7 +496,7 @@ def _value_span(text: str, position: int, name: str, marked: re.Pattern[str]) ->
     elif digest := _DIGEST.match(text, position):
         return digest.span()
     elif scheme := _SCHEME.match(text, position):
-        start, end = _value_span(text, scheme.end(), name, marked)
+        start, end = _one_value(text, scheme.end(), name, marked)
         return position, end if end > start else position
     elif text[position : position + 1] in tuple("[{(") and not marked.match(text, position):
         return position, _closing_bracket(text, position)

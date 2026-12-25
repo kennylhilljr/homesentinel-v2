@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from homesentinel.runtime.logging import (
+    ERROR_SUMMARIES,
     MAX_BYTES,
     PrivateRotatingFileHandler,
     RedactionFilter,
@@ -358,8 +359,8 @@ def test_at_plat_16_an_adapter_error_is_logged_as_code_and_summary(
 ) -> None:
     set_level("debug")
     for padding in (0, 150, 280, 290, 299):
-        summary = "x" * padding + f" {CANARY} password={CANARY} token=HSother " + "word " * 5000
-        log_adapter_error(log, redactor, "protocol_error", summary, integration="router")
+        body = "x" * padding + f" {CANARY} password={CANARY} token=HSother " + "word " * 5000
+        log_adapter_error(log, redactor, "protocol_error", body, integration="router")
     parsed = lines(path)
     assert len(parsed) == 5
     assert "HSother" not in path.read_text()
@@ -378,26 +379,46 @@ BODY = json.dumps({"error": "denied", "account": "HSsentinel", "device": "HSsent
 def test_at_plat_16_no_part_of_an_error_body_is_logged(
     path: Path, redactor: Redactor, body: str
 ) -> None:
-    def fail(summary: Any, body: str | bytes | None = None) -> None:
-        log_adapter_error(log, redactor, "denied", summary, integration="router", body=body)
+    def fail(body: object, code: Any = "denied", status: Any = None) -> None:
+        log_adapter_error(log, redactor, code, body, integration="router", status=status)
 
-    fail("the router answered 403", body)
-    fail("the router answered 403", body.encode())
+    fail(body, status=403)
+    fail(body.encode(), status=403)
+    for form in (body.strip(), f"answer: {body}", repr(body), ValueError(body), [body]):
+        fail(form)
     # Mistakes of the caller.
-    fail(f"answer: {body}", body)
-    fail(f"answer: {body!r}", body)
-    fail(body.encode())
-    fail(ValueError(body))
-    fail(json.loads(BODY))
-    if body.startswith("{"):
-        fail(body)
+    fail(None, code=body)
+    fail(None, status=body)
     assert "HSsentinel" not in path.read_text()
-    first, *others = lines(path)
-    assert first["msg"] == (
-        f"response body of {len(body)} bytes not logged: the router answered 403"
-    )
-    assert first["code"] == "denied"
-    assert all("adapter call failed" in line["msg"] for line in others[1:])
+    parsed = lines(path)
+    for line in parsed[:2]:
+        assert line["msg"] == (
+            f"adapter call failed (status 403); response body of {len(body)} bytes not logged"
+        )
+        assert line["code"] == "denied"
+    assert len(parsed) == 9
+    assert all(line["msg"].startswith("adapter call failed") for line in parsed)
+    assert parsed[7]["code"] == "invalid_code"
+
+
+@pytest.mark.at("AT-PLAT-16")
+def test_at_plat_16_an_adapter_error_has_no_parameter_for_free_text(
+    path: Path, redactor: Redactor
+) -> None:
+    body = "Access denied for account HSsentinel"
+    log_adapter_error(log, redactor, "denied", body, integration="router")
+    untyped: Any = log_adapter_error
+    with pytest.raises(TypeError):
+        untyped(log, redactor, "denied", body, integration="router", summary=body.strip())
+    (line,) = lines(path)
+    assert line["msg"] == "adapter call failed; response body of 36 bytes not logged"
+
+
+@pytest.mark.at("AT-PLAT-16")
+def test_at_plat_16_the_summary_belongs_to_the_code(path: Path, redactor: Redactor) -> None:
+    for code in ERROR_SUMMARIES:
+        log_adapter_error(log, redactor, code, integration="router")
+    assert {line["code"]: line["msg"] for line in lines(path)} == ERROR_SUMMARIES
 
 
 UNCAUGHT = """
