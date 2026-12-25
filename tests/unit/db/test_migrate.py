@@ -144,11 +144,28 @@ def test_earlier_files_of_a_failed_run_stay_applied(env: Env) -> None:
     assert env.versions() == [1]
 
 
-def test_a_file_that_ends_its_transaction_is_refused(env: Env) -> None:
-    env.add("0001_one.sql", ONE + "COMMIT;")
-    with pytest.raises(MigrationError, match="transaction"):
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "COMMIT;",
+        "end transaction;",
+        "ROLLBACK;",
+        "COMMIT; CREATE TABLE after_commit (n INTEGER);",
+        "COMMIT; BEGIN; CREATE TABLE after_commit (n INTEGER);",
+        "ROLLBACK; BEGIN; CREATE TABLE after_commit (n INTEGER);",
+    ],
+)
+def test_a_file_that_ends_its_transaction_changes_nothing(env: Env, ending: str) -> None:
+    env.add("0001_one.sql", ONE + ending)
+    with pytest.raises(MigrationError, match=r"0001_one\.sql must not end its transaction"):
         env.run()
+    assert not env.conn.in_transaction
     assert env.versions() == []
+    assert env.tables() == {"schema_migrations"}
+    # The corrected file applies on the same connection.
+    env.add("0001_one.sql", ONE)
+    assert env.run().to_version == 1
+    assert env.conn.execute("SELECT count(*) FROM one").fetchone()[0] == 1
 
 
 def test_nothing_is_applied_when_the_backup_fails(env: Env) -> None:

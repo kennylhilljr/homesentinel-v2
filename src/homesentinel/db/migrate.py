@@ -155,12 +155,31 @@ def _back_up(conn: sqlite3.Connection, path: Path) -> None:
         raise
 
 
+def _keep_transaction(action: int, operation: str | None, *_: str | None) -> int:
+    """Authorizer that refuses COMMIT, END and ROLLBACK before they run.
+
+    BEGIN may pass: inside the runner's transaction SQLite itself refuses another one.
+    """
+    if action == sqlite3.SQLITE_TRANSACTION and operation != "BEGIN":
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
 def _apply(conn: sqlite3.Connection, migration: _Migration, clock: Clock) -> None:
     try:
         # BEGIN is part of the script, because executescript() commits an open transaction.
-        conn.executescript("BEGIN IMMEDIATE;\n" + migration.content.decode())
-        if not conn.in_transaction:
-            raise MigrationError(f"{migration.file_name} must not end its transaction")
+        script = "BEGIN IMMEDIATE;\n" + migration.content.decode()
+        conn.set_authorizer(_keep_transaction)
+        try:
+            conn.executescript(script)
+        except sqlite3.DatabaseError as error:
+            if error.sqlite_errorcode == sqlite3.SQLITE_AUTH:
+                raise MigrationError(
+                    f"{migration.file_name} must not end its transaction"
+                ) from error
+            raise
+        finally:
+            conn.set_authorizer(None)
         conn.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at)"
             " VALUES (?, ?, ?, ?)",
