@@ -113,6 +113,34 @@ SHAPES = {
             *("%7B", "%7e", "%C3%BC", "%2520", "%", *"+/!*'(),;:@$~?[]|."),
         )
     },
+    **{
+        f"exempt name before {mark} in {start!r}": f"{start}ssid{mark}hint=HSCANARY123&x=1"
+        for mark in ("%3A", "%3a", "%3D", "%253A", "%253D", ":")
+        for start in ("https://router.test/?", "/x?a=1&", "")
+    },
+    **{
+        f"{key} in {quote_mark} after {start}{mark}": (
+            f"{start}{mark}{key}{quote_mark}HSCANARY1 HSCANARY2{quote_mark}"
+        )
+        for start in ("token=abc", "token=abc;Bearer first", "token: abc", "/?token+x=abc")
+        for mark in ",;"
+        for key in ("password=", "password:", "password%20hint=")
+        for quote_mark in ('"', "'", '\\"')
+    },
+    "bracket after a value": "token=abc;pins=[HSCANARY1, HSCANARY2]",
+    "assignment after a bracket": 'token=[abc],password="HSCANARY1 HSCANARY2"',
+    **{
+        f"value with {mark} at {start!r}": f"{start}abc{mark}HSCANARY123{end}"
+        for mark in (*"'!$()*+,;:@/?[]~|\\#=", "','", "'),", "%27", "%26")
+        for start in ("https://router.test/?password%20hint=", "/x?a=it's&pin=", "password=")
+        for end in ("&x=1", "")
+    },
+    "query value in apostrophes": "/?password='abc'HSCANARY123&x=1",
+    "query value in brackets": "/?password=(abc)HSCANARY123&x=1",
+    "nested query value with an apostrophe": "next=%2Fx%3Ftoken%3Dabc'HSCANARY123",
+    "text value with an apostrophe": "password: abc'HSCANARY123",
+    "compact repr": "{'u':'/?token=x','password':'HSCANARY1 HSCANARY2'}",
+    "compact repr after a space": "'GET /?token=x','password':'HSCANARY1 HSCANARY2'",
     "encoded slash in a name": "?token%2Fvalue=HSCANARY123",
     "form with a space in the name": "password+hint=HSCANARY123&x=1",
     "later parameter": "a=1&my+token/value=HSCANARY123",
@@ -373,6 +401,22 @@ def test_what_follows_a_credential_after_a_value_is_kept() -> None:
     assert redactor.text("/?password%20hint=x1&b=2") == "/?password%20hint=[REDACTED]&b=2"
 
 
+@pytest.mark.parametrize("mark", "'!$()*+,;:@/?[]~|#=")
+def test_the_parameter_after_a_query_value_is_kept(mark: str) -> None:
+    text = f"/?password%20hint=a{mark}b{mark}&x=1"
+    assert Redactor().text(text) == "/?password%20hint=[REDACTED]&x=1"
+
+
+def test_the_string_around_a_query_value_is_kept() -> None:
+    redactor = Redactor()
+    assert redactor.text("['/?token=x','b']") == "['/?token=[REDACTED]','b']"
+    assert redactor.text("for url 'http://h/?a=1&token=x'") == (
+        "for url 'http://h/?a=1&token=[REDACTED]'"
+    )
+    assert redactor.text("('GET /?token=x', 5)") == "('GET /?token=[REDACTED]', 5)"
+    assert redactor.text("f(token='x', b='y')") == "f(token='[REDACTED]', b='y')"
+
+
 def test_input_is_not_changed() -> None:
     data = {"password": "x", "a": ["Bearer y"]}
     Redactor().redact(data)
@@ -432,6 +476,15 @@ LONG = [
     "a;Bearer ",
     "a;token: ",
     "a;<Cookie ",
+    "token=a;",
+    "token=a'",
+    "token=a&",
+    "?token=a'&",
+    "token=(",
+    "token=a;pin=(",
+    "a;pin='a'",
+    'a;pin="a',
+    "a;cookie=",
     "token+",
     "a,",
     "?a",
