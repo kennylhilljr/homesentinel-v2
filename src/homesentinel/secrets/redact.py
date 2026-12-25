@@ -106,12 +106,14 @@ _COOKIE_OBJECT = re.compile(r"<Cookie [^>]*+")
 _DIGEST = re.compile(r"digest[ \t][^\r\n]*+", re.IGNORECASE)
 _NO_VALUE = re.compile(r"""(?:None|null|[Tt]rue|[Ff]alse)(?=[\s,;&)}\]"']|\Z)""")
 _RUN = re.compile(r"""[^\s&"]*+""")
-# The start of a word that is or has an open Python string, as in `url='http:`.
-_OPENS_STRING = re.compile(r"(?:[^?'/]*[=(\[{,:])?b?'")
+# The start of a word that is or has an open Python string, as in `url='http:`. A quote after a "?"
+# or "&" belongs to the query.
+_OPENS_STRING = re.compile(r"(?:[^?&'/]*[=(\[{,:])?b?'")
 _CLOSING_QUOTE = re.compile(r"""\\*+["']""")
 _QUOTE_START = re.compile(r"""b?\\{0,16}+["']""")
 _OPEN_STRING = re.compile(r"""b?\\{0,16}+'[^']*+\Z""")
 _NOTHING = ("", "None", "null", "true", "True", "false", "False")
+_PUNCTUATION = "'\\])},;:."  # what can follow a closing quote without being part of a value
 _MAX_WORD = 512
 _MAX_AFTER_QUOTE = 200
 # An apostrophe that is escaped, or that a letter or digit follows, does not close a string.
@@ -420,6 +422,10 @@ def _scrub(
         if not is_secret(text, match, secret):
             continue
         start, end = _value_span(text, match, marked, secret)
+        if is_secret is _is_secret_parameter:
+            string = _string_around(text, match, secret)
+            if string is not None:
+                start, end = _with_string(text, match, string, end, marked)
         position = max(position, end)
         if start == end or marked.fullmatch(text, start, end):
             continue
@@ -437,24 +443,48 @@ def _is_secret_key(text: str, match: re.Match[str], secret: NameRule) -> bool:
     return not _starts_exception(text, match)
 
 
-def _is_in_quoted_value(text: str, match: re.Match[str], secret: NameRule) -> bool:
-    """Tell whether the last part of a name stands in a string, as in ``token:'x=1'``."""
+def _string_around(text: str, match: re.Match[str], secret: NameRule) -> int | None:
+    """Return where the string begins that the last part of a name is in, as in ``token:'x=1'``.
+
+    Only the string of a secret key counts.
+    """
     name = match["name"]
     if "'" not in name:
-        return False
+        return None
     spaced = text[max(0, match.start() - 1) : match.start()] in (" ", "\t")
-    if spaced and _OPEN_STRING.match(
-        name
-    ):  # as in "token: 'x=1'", where the name begins after the space
+    if spaced and _OPEN_STRING.match(name):  # "token: 'x=1'", where the name is only "'x"
         before = text[max(0, match.start() - _LAST_LENGTH) : match.start()]
         key = _KEY_BEFORE.search(before)
-        return key is not None and _ends_run_with_secret(key["name"], secret)
-    return ":" in name and any(
-        ":" in (key["separator"] or "")
-        and _OPEN_STRING.match(name, key.end())
-        and _ends_run_with_secret(key["name"], secret)
-        for key in _KEY.finditer(name)
-    )
+        return match.start() if key and _ends_run_with_secret(key["name"], secret) else None
+    if ":" not in name:
+        return None
+    for key in _KEY.finditer(name):
+        if (
+            ":" in (key["separator"] or "")
+            and _OPEN_STRING.match(name, key.end())
+            and _ends_run_with_secret(key["name"], secret)
+        ):
+            return match.start() + key.end()
+    return None
+
+
+def _with_string(
+    text: str, match: re.Match[str], string: int, end: int, marked: re.Pattern[str]
+) -> tuple[int, int]:
+    """Return the span of a parameter value and of the string around the end of its name.
+
+    ``token:'x=1'`` can be a key with a quoted value, or a parameter whose value has an apostrophe.
+    Nothing tells which, so what either reading takes for the value must go.
+    """
+    before = text[max(0, match.start() - 1) : match.start()]
+    if before == "&" or "?" in text[match.start() : string]:  # certainly a query
+        run = _RUN.match(text, match.end())
+        end = max(end, run.end() if run else end)
+    first, last = _one_value(text, string, "", marked)
+    closing = _CLOSING_QUOTE.match(text, last)
+    if text[closing.end() if closing else last : end].strip(_PUNCTUATION):
+        return string, end  # with the quotes, because one alone would open a string
+    return first, last
 
 
 def _is_secret_parameter(text: str, match: re.Match[str], secret: NameRule) -> bool:
@@ -462,8 +492,6 @@ def _is_secret_parameter(text: str, match: re.Match[str], secret: NameRule) -> b
     if not match["separator"]:
         return False
     name = match["name"]
-    if _is_in_quoted_value(text, match, secret):
-        return False  # as a key it goes with the whole quoted value
     before = text[max(0, match.start() - 1) : match.start()]
     if before == "&":
         return secret(name.removeprefix("amp;"))
@@ -521,6 +549,8 @@ def _value_span(
                 scanned[index] = inner.end()
                 if not is_secret(text, inner, secret):
                     continue
+                if is_secret is _is_secret_parameter and _string_around(text, inner, secret):
+                    continue  # as a key it goes with the whole string
                 quoted = _QUOTE_START.match(text, inner.end())
                 # An unquoted value inside this one cannot end later, unless it starts at the end.
                 # Inside a query value nothing but a quoted value can.
@@ -604,7 +634,7 @@ def _end_of_rest(text: str, end: int) -> int:
     rest = _RUN.match(text, end)
     if closing := _CLOSING_QUOTE.match(text, end):
         rest = _RUN.match(text, closing.end())
-    return rest.end() if rest and rest[0].strip("'\\])},;:.") else 0
+    return rest.end() if rest and rest[0].strip(_PUNCTUATION) else 0
 
 
 def _word_before(text: str, position: int) -> str:

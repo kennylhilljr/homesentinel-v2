@@ -192,6 +192,24 @@ SHAPES = {
         r"/?sid: \'pin=;HSCANARY1\',x+pin=" + '"HSCANARY2"&' + r"secret:\'a&HSCANARY3\'"
     ),
     "secret path before a colon": "/?token/x:'a=HSCANARY1&x=1",
+    **{
+        f"parameter name with a colon and {quote_mark}, {value} after {start!r}": (
+            f"{start}{colon}{quote_mark}hint{equals}{value}{end}"
+        )
+        for start in ("/?token", "/x?a=1&token", "a=1&token", "token", "/?my+pin/x")
+        for colon in (":", "%3A:")
+        for quote_mark in ("'", "\\'", "b'")
+        for equals in ("=", "%3D")
+        for value in ("abc'HSCANARY123", "abc\\'HSCANARY123", "a'b'HSCANARY123", "'HSCANARY123")
+        for end in (" status=200", "&x=1", "")
+    },
+    "comma after a quote in a query value": "/?token:'hint=abc',HSCANARY123 status=200",
+    "comma after a quote in a later value": "a=1&token:'hint=abc',HSCANARY123 status=200",
+    "bracket before a quote in a later name": "a=1&token[:'=abc',HSCANARY123 status=200",
+    "secret parameter in a string after a space": "token: 'pin=abc'HSCANARY123 status=200",
+    "two quoted parts in a name": "/?pin:'token:'hint=HSCANARY123 status=200",
+    "quote from an earlier parameter": "/?pin:'x&token:'hint=HSCANARY123 status=200",
+    "string after an exception name": "SessionExpired: '/my/pin+hint=HSCANARY123' status=200",
     "ampersand in an open quote": "/?token=abc;password='first&HSCANARY123",
     "text after a quoted value": "/?token=abc;password='a&b'HSCANARY123&x=1",
     "text after a quoted query value": "/?password='a&b',HSCANARY123&x=1",
@@ -474,6 +492,15 @@ def test_what_follows_a_query_parameter_is_kept(name: str, value: str) -> None:
     assert Redactor().text(text) == f"/?{name}=[REDACTED]&x=1 status=200"
 
 
+def test_what_follows_a_parameter_name_with_a_quote_is_kept() -> None:
+    redactor = Redactor()
+    for end in (" status=200", "&x=1 status=200"):
+        for start in ("/?token:", "a=1&token:", "token:"):
+            assert redactor.text(f"{start}'hint=abc'def{end}") == f"{start}[REDACTED]{end}"
+            assert redactor.text(f"{start}'hint=abc'{end}") == f"{start}'[REDACTED]'{end}"
+    assert redactor.text("{'token':'/?sid=1','b':'c'}") == "{'token':'[REDACTED]','b':'c'}"
+
+
 def test_the_string_around_a_query_value_is_kept() -> None:
     redactor = Redactor()
     assert redactor.text(r"url='/?token=a\'b&x=1'") == "url='/?token=[REDACTED]&x=1'"
@@ -575,6 +602,13 @@ LONG = [
     "pin:'a=",
     "pin: 'a=",
     "pin:'a",
+    "pin:'a=b ",
+    "pin:'a=b' ",
+    "pin:'a=b'c ",
+    "&pin:'a=b'c",
+    "&pin:'a=b',",
+    "&pin:\\'a=b",
+    "pin: 'pin=b'c ",
     "pin='a&b';",
     "&pin='a';pin='b&c'",
     "token+",
