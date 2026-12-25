@@ -164,6 +164,34 @@ SHAPES = {
         f"{value} in a quoted url": repr({"u": f"/?a=1&token={value}", "x": 1})
         for value in ("(abc)HSCANARY1", "[abc]|HSCANARY1", "None]HSCANARY1", "null;HSCANARY1")
     },
+    **{
+        f"chain of {len(keys)} with {quote_mark} and {gap!r} after {start}": start
+        + mark.join(
+            f"{key}{quote_mark}HSCANARY{index}{gap}HSCANARY{index}{quote_mark}"
+            for index, key in enumerate(keys)
+        )
+        for start, mark in (
+            ("/?token=a;", ";"),
+            ("/?token=a,", ","),
+            ("/?", ";"),
+            ("token=a;", ";"),
+        )
+        for keys in (
+            ("password=", "pin="),
+            ("password=", "pin=", "secret="),
+            ("password=", "x+pin=", "secret:", "sid=", "token="),
+        )
+        for quote_mark in ("'", '"', "\\'", '\\"')
+        for gap in ("&", " ", "&x=1&pin=")
+    },
+    "assignment in a quoted value": "secret:'x=1;HSCANARY1'; sid: '&HSCANARY2'",
+    "assignment in an escaped quoted value": r"/?sid:\'x=1;HSCANARY1\',pin: \'&HSCANARY2\'",
+    "secret name in a quoted value": r"sid: \'pin=;HSCANARY1\'; sid: \'x&HSCANARY2\'",
+    "secret name in a quoted value before &": "sid: 'a pin=;HSCANARY1'&sid: 'x&HSCANARY2'",
+    "secret name in a quoted value before a key": (
+        r"/?sid: \'pin=;HSCANARY1\',x+pin=" + '"HSCANARY2"&' + r"secret:\'a&HSCANARY3\'"
+    ),
+    "secret path before a colon": "/?token/x:'a=HSCANARY1&x=1",
     "ampersand in an open quote": "/?token=abc;password='first&HSCANARY123",
     "text after a quoted value": "/?token=abc;password='a&b'HSCANARY123&x=1",
     "text after a quoted query value": "/?password='a&b',HSCANARY123&x=1",
@@ -439,6 +467,13 @@ def test_the_parameter_after_a_query_value_is_kept(mark: str) -> None:
     assert Redactor().text(text) == "/?password%20hint=[REDACTED]&x=1"
 
 
+@pytest.mark.parametrize("name", ["cookie", "Authorization", "session_cookie", "token"])
+@pytest.mark.parametrize("value", ["blue", "b", "azure", "\\blue", "a\\b", "\\", "b\\x", "[b"])
+def test_what_follows_a_query_parameter_is_kept(name: str, value: str) -> None:
+    text = f"/?{name}={value}&x=1 status=200"
+    assert Redactor().text(text) == f"/?{name}=[REDACTED]&x=1 status=200"
+
+
 def test_the_string_around_a_query_value_is_kept() -> None:
     redactor = Redactor()
     assert redactor.text(r"url='/?token=a\'b&x=1'") == "url='/?token=[REDACTED]&x=1'"
@@ -535,6 +570,13 @@ LONG = [
     '&pin="',
     "&pin=b",
     "&cookie=(",
+    "&cookie=b",
+    ";pin='a&b'",
+    "pin:'a=",
+    "pin: 'a=",
+    "pin:'a",
+    "pin='a&b';",
+    "&pin='a';pin='b&c'",
     "token+",
     "a,",
     "?a",

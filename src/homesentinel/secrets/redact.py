@@ -98,6 +98,9 @@ _LAST_SCHEME = re.compile(
     re.IGNORECASE,
 )
 _LAST_KEY = re.compile(rf"(?<![\w.%-])(?:[\w.-]++|{_ESCAPE})++(?=[\]:=]*+\Z)")
+_KEY_BEFORE = re.compile(
+    rf"""(?<![\w.%-])(?P<name>(?:[\w.-]++|{_ESCAPE})++)[\\"'\]]*+[ \t]*+[:=][ \t]++\Z"""
+)
 _LAST_LENGTH = 200
 _COOKIE_OBJECT = re.compile(r"<Cookie [^>]*+")
 _DIGEST = re.compile(r"digest[ \t][^\r\n]*+", re.IGNORECASE)
@@ -106,7 +109,8 @@ _RUN = re.compile(r"""[^\s&"]*+""")
 # The start of a word that is or has an open Python string, as in `url='http:`.
 _OPENS_STRING = re.compile(r"(?:[^?'/]*[=(\[{,:])?b?'")
 _CLOSING_QUOTE = re.compile(r"""\\*+["']""")
-_QUOTE_STARTS = ('"', "'", "\\", "b")
+_QUOTE_START = re.compile(r"""b?\\{0,16}+["']""")
+_OPEN_STRING = re.compile(r"""b?\\{0,16}+'[^']*+\Z""")
 _NOTHING = ("", "None", "null", "true", "True", "false", "False")
 _MAX_WORD = 512
 _MAX_AFTER_QUOTE = 200
@@ -433,11 +437,33 @@ def _is_secret_key(text: str, match: re.Match[str], secret: NameRule) -> bool:
     return not _starts_exception(text, match)
 
 
+def _is_in_quoted_value(text: str, match: re.Match[str], secret: NameRule) -> bool:
+    """Tell whether the last part of a name stands in a string, as in ``token:'x=1'``."""
+    name = match["name"]
+    if "'" not in name:
+        return False
+    spaced = text[max(0, match.start() - 1) : match.start()] in (" ", "\t")
+    if spaced and _OPEN_STRING.match(
+        name
+    ):  # as in "token: 'x=1'", where the name begins after the space
+        before = text[max(0, match.start() - _LAST_LENGTH) : match.start()]
+        key = _KEY_BEFORE.search(before)
+        return key is not None and _ends_run_with_secret(key["name"], secret)
+    return ":" in name and any(
+        ":" in (key["separator"] or "")
+        and _OPEN_STRING.match(name, key.end())
+        and _ends_run_with_secret(key["name"], secret)
+        for key in _KEY.finditer(name)
+    )
+
+
 def _is_secret_parameter(text: str, match: re.Match[str], secret: NameRule) -> bool:
     """Tell whether an assignment in a query string or form has a secret name."""
     if not match["separator"]:
         return False
     name = match["name"]
+    if _is_in_quoted_value(text, match, secret):
+        return False  # as a key it goes with the whole quoted value
     before = text[max(0, match.start() - 1) : match.start()]
     if before == "&":
         return secret(name.removeprefix("amp;"))
@@ -482,12 +508,12 @@ def _value_span(
     name would go and leave a secret that nothing recognizes.
     """
     position = match.end()
-    start, end, extent = _first_value(text, match, marked)
+    start, end, extent, parsed = _first_value(text, match, marked)
     if extent != "unit" and text[end : end + 1] == '"':  # the backslash of \\" is not in the value
         end = position + len(text[position:end].rstrip("\\"))
     if extent == "unit" or start == end:
         return start, end
-    scanned = [position] * len(_ASSIGNMENTS)
+    scanned = [parsed] * len(_ASSIGNMENTS)
     while True:
         before = end
         for index, (pattern, is_secret) in enumerate(_ASSIGNMENTS):
@@ -495,7 +521,7 @@ def _value_span(
                 scanned[index] = inner.end()
                 if not is_secret(text, inner, secret):
                     continue
-                quoted = text[inner.end() : inner.end() + 1] in _QUOTE_STARTS
+                quoted = _QUOTE_START.match(text, inner.end())
                 # An unquoted value inside this one cannot end later, unless it starts at the end.
                 # Inside a query value nothing but a quoted value can.
                 if not quoted and (
@@ -508,10 +534,11 @@ def _value_span(
                 ):
                     continue
                 value, after = _one_value(text, inner.end(), inner["name"], marked)
-                if value > inner.end():
-                    after = max(after, _end_of_rest(text, after))
-                if inner.end() < end:
+                if inner.end() < end or value > inner.end():
                     scanned[index] = max(scanned[index], after)
+                if value > inner.end() and after >= end:
+                    # The rest is not parsed yet, so the scan goes on in it.
+                    end = max(after, _end_of_rest(text, after))
                 end = max(end, after)
             scanned[index] = max(scanned[index], end)
         if text[end : end + 1] in (" ", "\t"):
@@ -523,8 +550,8 @@ def _value_span(
 
 def _first_value(
     text: str, match: re.Match[str], marked: re.Pattern[str]
-) -> tuple[int, int, Extent]:
-    """Return the span of a value, and what it can run into.
+) -> tuple[int, int, Extent, int]:
+    """Return the span of a value, what it can run into, and where to look for that from.
 
     An apostrophe is a valid character of a query value, so it ends a value only inside a string
     in single quotes, or as the last character before a space.
@@ -534,42 +561,42 @@ def _first_value(
     in_string = bool(_ESCAPED.sub("", word).count("'") % 2 and _OPENS_STRING.match(word))
     is_url = "=" in (match["separator"] or "") and ("?" in word or "&" in word)
     first = text[position : position + 1]
-    if is_url and first not in _QUOTE_STARTS:
+    if is_url and not _QUOTE_START.match(text, position):
         # Before anything that looks for a closing bracket, which could be far behind the "&".
         query = (_UNQUOTED if in_string else _RUN).match(text, position)
         if query and text[query.end() : query.end() + 1] == "&":
             if query[0] in _NOTHING:
-                return position, position, "unit"
-            return position, query.end(), "query"
+                return position, position, "unit", position
+            return position, query.end(), "query", position
     start, end = _one_value(text, position, match["name"], marked)
     if is_url and start > position:
         rest = _end_of_rest(text, end)
-        return (position, rest, "query") if rest else (start, end, "unit")
+        return (position, rest, "query", end) if rest else (start, end, "unit", end)
     whole_line = bool(_WHOLE_LINE_NAME.search(_decoded(match["name"])))
     bracket = first in tuple("[{(") and not marked.match(text, position)
     extent: Extent = "unit" if start > position or whole_line or bracket else "open"
     if in_string and is_url:
         whole = _UNQUOTED.match(text, position)
         if whole and whole[0] not in _NOTHING and whole.end() > end:
-            return position, whole.end(), "open"
+            return position, whole.end(), "open", position
     if in_string or (start == end and not is_url):
-        return start, end, extent
+        return start, end, extent, position
     # Repeated quotes would make a long run cost its length each time.
     limit = len(text) if start == position else end + _MAX_AFTER_QUOTE
     run = _RUN.match(text, position, limit)
     if run is None or run[0] in _NOTHING:
-        return start, end, extent
+        return start, end, extent, position
     joined = text[run.end() : run.end() + 1] == "&"
-    if start > position and (end >= run.end() or not joined):
-        return start, end, "unit"
-    last = run.end()
-    if not joined:
-        shown = run[0].rstrip("])},;:.")
-        if shown.endswith("'"):
-            last = position + len(shown) - 1
-    if last <= end:
-        return position, end, extent
-    return position, last, "open"
+    if start > position and (not joined or end >= run.end() or not _end_of_rest(text, end)):
+        return start, end, "unit", position
+    if extent == "unit" and run.end() <= end:
+        return position, end, extent, position
+    end = max(end, run.end())
+    if not (is_url and joined):
+        shown = text[position:end].rstrip("])},;:.")
+        if shown.endswith("'"):  # which can be escaped
+            end = position + len(shown[:-1].rstrip("\\"))
+    return position, end, "open", position
 
 
 def _end_of_rest(text: str, end: int) -> int:
