@@ -31,9 +31,9 @@ The Deco is also one side of name sync (parent FR-22): its client names are comp
 | Client list and client-to-node map | partial; the firmware's client list endpoint is often unavailable and v1 falls back to per-node queries |
 | Deco client merge into the device list (names) | working |
 | Per-client mesh steering toggle | unverified |
-| Node reboot | reboots all nodes, with no control in the UI |
+| Node reboot | none: v1's code has no reboot call, so there is no working example to follow |
 | Wi-Fi settings read | partial |
-| Wi-Fi settings write (SSID, password, band steering) | not working |
+| Wi-Fi settings write | SSID and password only, through the local form `admin/wireless?form=wlan`; not proven on the real device and not checked by reading it back. No band steering write |
 | QoS view | built from the client list; there is no QoS endpoint |
 | "Optimize network" | no endpoint exists; it only refreshes data |
 | "IoT network" toggle | no effect |
@@ -51,7 +51,7 @@ The Deco is also one side of name sync (parent FR-22): its client names are comp
 5. Local naming of nodes (v1 "auto-name nodes", stored locally).
 6. The pinned ("preferred") node per device, which v1 stores locally; in v2 the registry owns the field (FR-4) and this component reports pinned versus actual node.
 7. Per-client mesh steering, if it verifies on the current firmware.
-8. Node reboot, now a confirmed control in the UI and CLI.
+8. Node reboot, as a confirmed control in the UI and CLI (new work, see section 2.1).
 
 ### 2.3 Deliberately dropped
 
@@ -60,7 +60,7 @@ The Deco is also one side of name sync (parent FR-22): its client names are comp
 | "Optimize network" button | no endpoint exists; it was a refresh labelled as an action |
 | QoS view and editing | no real QoS endpoint; parent non-goal |
 | "IoT network" toggle | did nothing |
-| Wi-Fi settings write | not working; returns only if a write path is proven on the real device (FR-16.8) |
+| Wi-Fi settings write | unproven; returns only if a write path is proven on the real device (FR-16.8). v1's form (section 2.1) is the first candidate to test |
 | Wi-Fi on/off and guest Wi-Fi toggles | same rule as Wi-Fi settings writes; read-only until proven |
 | Rename pushed to the Deco as a side effect of renaming a device | did not persist; names live in HomeSentinel (FR-16.9); a Deco rename returns only through name sync once a persistent path is proven (FR-16.14) |
 | Server-side SVG topology (NetworkX, matplotlib) | the UI renders the graph from topology data |

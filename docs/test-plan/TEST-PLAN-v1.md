@@ -6,7 +6,7 @@
 | **Date** | 2026-10-18, revised 2026-12-24 (scope change 2) |
 | **Covers** | [PRD v1](../prd/PRD-v1.md), its component PRDs, [Technical spec v1](../spec/SPEC-v1.md), [Migration spec v1](../migration/MIGRATION-SPEC-v1.md) |
 
-This plan turns the requirements of the parent PRD and its nine component PRDs into one catalog of acceptance tests, assigns each test to a level, a milestone and the work units of the [technical spec](../spec/SPEC-v1.md) (section 15), and defines the gate that each milestone must pass. It reflects scope change 1 (2026-10-18: Alarm.com and smart home control removed) and scope change 2 (2026-12-24: Alexa removed completely, name sync kept for HomeSentinel and the Deco mesh only, HiBoost restored as an optional read-only integration that is off by default). Every removed ID stays reserved. All fixture sizes are chosen test sizes.
+This plan turns the requirements of the parent PRD and its nine component PRDs into one catalog of acceptance tests, assigns each test to a level, a milestone and the work units of the [technical spec](../spec/SPEC-v1.md) (section 15), and defines the gate that each milestone must pass. It reflects scope change 1 (2026-10-18: home security and smart home control removed) and scope change 2 (2026-12-24: Alexa removed completely, name sync kept for HomeSentinel and the Deco mesh only, HiBoost restored as an optional read-only integration that is off by default). Every removed ID stays reserved. All fixture sizes are chosen test sizes.
 
 The PRDs own the requirements, the technical spec and the migration spec own every concrete name (paths, commands, settings keys, events, test files), and this plan owns the acceptance test IDs it adds, the test naming convention, and the milestone gates. Where this plan needed a name that no spec defined, section 9 records how the spec adopted it.
 
@@ -361,7 +361,7 @@ Every test of every component PRD appears below in PRD order, followed by the te
 | AT-CELL-44 | FR-20.13 | integration | M2 | M1-12, M2-04 | yes | Given a 3-year speed test fixture, when retention runs, then results from the last 2 years are kept and older results are replaced by daily summaries. (added in test plan) |
 | AT-CELL-45 | FR-20.16 | integration | M2 | M1-12, M2-03 | yes | Given radio state-change events older than 30 days, when the raw radio purge runs, then the events remain. (added in test plan) |
 | AT-CELL-46 | FR-20.17; P-MIG-26 | integration, e2e | M2 | M2-07 | yes | Given the default settings, when a simulated day passes, then the HiBoost fake records zero calls and the Cellular and Speed page has no booster section (FR-20.17). |
-| AT-CELL-47 | FR-20.18, FR-20.19; P-MIG-26 | contract, integration | M2 | M2-07 | yes | Given HiBoost enabled, primary mode and a recorded fixture, when polls run for a simulated hour, then status and every field of FR-20.18 are stored per band with 12 readings each, and a missing field shows "not reported"; given parallel-run mode, then no poll runs and the HiBoost fake records zero calls; when retention runs, then raw samples older than 365 days are deleted and no summary is written (FR-20.18, FR-20.19). (tightened) |
+| AT-CELL-47 | FR-20.18, FR-20.19, FR-40.1; P-MIG-26 | contract, integration | M2 | M2-07 | yes | Given HiBoost enabled, primary mode and a recorded fixture, when polls run for a simulated hour, then status and every field of FR-20.18 are stored per band with 12 readings each, and a missing field shows "not reported"; given parallel-run mode, then no poll runs, `POST /integrations/hiboost/test` and `POST /secrets/verify` for `hiboost` return 409 `shadow_mode`, `POST /secrets/verify` without a name leaves HiBoost out, and the HiBoost fake records zero calls; when retention runs, then raw samples older than 365 days are deleted and no summary is written (FR-20.18, FR-20.19). (tightened) |
 | AT-CELL-48 | FR-20.20; P-MIG-26 | contract | M2; MCP leg M5 | M2-07, M5-03 | yes | Given HiBoost enabled, when the action catalog, the adapter's capabilities and the UI, CLI and MCP surfaces are listed, then none offers a booster write (FR-20.20). |
 | AT-CELL-49 | FR-20.21; P-MIG-26 | contract, integration | M2 | M2-07 | yes | Given HiBoost enabled and a fake that fails, repeats login errors or returns a renamed field, when polls run, then logins stay within budget, health shows the reason, the last reading is kept, and gateway and speed reads succeed (FR-20.21). |
 | AT-CELL-50 | FR-20.22; P-MIG-26 | unit | M2 | M2-07 | yes | Given the import graph, when it is checked, then only the adapter registry and the hosting page depend on the HiBoost modules (FR-20.22). |
@@ -395,7 +395,7 @@ Every test of every component PRD appears below in PRD order, followed by the te
 | AT-ALX-22 | reserved | n/a | n/a | n/a | n/a | Removed in scope change 2; id reserved (rejected token request). |
 | AT-ALX-23 | reserved | n/a | n/a | n/a | n/a | Removed in scope change 2; id reserved (authorization endpoint). |
 | AT-ALX-24 | reserved | n/a | n/a | n/a | n/a | Removed in scope change 2; id reserved (bridge deployment rollback). |
-| AT-ALX-25 | reserved | n/a | n/a | n/a | n/a | Removed in scope change 1 (Alarm.com adapter). |
+| AT-ALX-25 | reserved | n/a | n/a | n/a | n/a | Removed in scope change 1 (home security adapter). |
 | AT-ALX-26 | reserved | n/a | n/a | n/a | n/a | Removed in scope change 2; id reserved (cloud store canary scan). |
 | AT-ALX-27 | reserved | n/a | n/a | n/a | n/a | Removed in scope change 2; id reserved (end of the token migration window). |
 | AT-ALX-28 | reserved | n/a | n/a | n/a | n/a | Removed in scope change 2; id reserved (account link unchanged). |
@@ -632,35 +632,35 @@ Every test of every component PRD appears below in PRD order, followed by the te
 | AT-MIG-11 | FR-38.3; P-MIG-36 | migration | M2 | M2-01 | yes | Given an import killed after an arbitrary batch, when re-run, then the result equals a clean run with no duplicate rows. |
 | AT-MIG-12 | FR-38.3; P-MIG-36 | migration | M2 | M2-01 | yes | Given an import run twice on one snapshot, when compared, then the second adds zero rows and its report matches apart from run IDs and times. |
 | AT-MIG-13 | FR-38.5 | migration | M2 | M2-01 | yes | Given a v1 database that records a migration newer than 019, or whose recorded migrations skip one, when the plan runs, then it stops with a schema finding. (tightened) |
-| AT-MIG-14 | FR-39.1, FR-39.4, FR-39.10, FR-29.1; P-MIG-37, P-MIG-40 | migration | M2 | M2-02 | yes | Given canaries in every credential source, when the credential step runs, then every mapped Keychain item exists with the canary's fingerprint and status `migrated`, or `migrated (dormant)` for Alarm.com and, while it is off, HiBoost; every Alexa record is listed as `not migrated` and creates no item. (tightened) |
-| AT-MIG-15 | FR-39.2; P-MIG-37 | migration | M2 | M2-02 | yes | Given different canaries for one value in the v1 environment and the database, when migrated, then the environment's is carried; a `.env`-only value is carried and marked `dotenv`. |
+| AT-MIG-14 | FR-39.1, FR-39.4, FR-39.10, FR-29.1; P-MIG-37, P-MIG-40 | migration | M2 | M2-02 | yes | Given canaries in every credential source, when the credential step runs, then every mapped Keychain item exists with the canary's fingerprint and status `migrated`, or `migrated (dormant)` for home security and, while it is off, HiBoost; every Alexa record is listed as `not migrated` and creates no item. (tightened) |
+| AT-MIG-15 | FR-39.2; P-MIG-37 | migration | M2 | M2-02 | yes | Given different canaries for one credential (username and password) in the v1 environment and the database, when migrated, then the environment's is carried; given only the password or only the username in the environment, then the database's pair is carried and the lone variable is a finding; given a database record with only a password, then the password is carried and the missing username is a finding, also when `.env` holds a full pair; a credential found only in `.env` is carried and marked `dotenv`. |
 | AT-MIG-16 | FR-39.3; P-MIG-37 | migration | M2 | M2-02 | yes | Given credential rows stored encrypted and one stored as plain JSON, when migrated with the right key, then all are carried; with a wrong key, the step stops before writing any item. |
 | AT-MIG-17 | FR-39.4, FR-39.6; P-MIG-37 | migration | M2 | M2-02 | yes | Given a completed credential step, when re-run unchanged, then every item is `unchanged`; after one v1 value changes, only that item updates; an item I set in v2 is `kept (set in v2)`. |
 | AT-MIG-18 | NFR-2.80, FR-39.3; P-MIG-37 | migration | M2 | M2-02 | yes | Given planted canaries and a full plan, snapshot, import, credential and verify run, when every output, report, log, snapshot, database and WAL is scanned as bytes, then no canary or derived form appears. |
 | AT-MIG-19 | FR-39.7; P-MIG-37 | migration | M2 | M2-02 | yes | Given a 6-digit v1 PIN, when migrated, then only a PIN hash that verifies it is stored; given a 4-digit PIN, then nothing is stored and the report says why. |
 | AT-MIG-20 | FR-39.5, FR-39.8; P-MIG-37, P-MIG-38 | migration | M2 | M2-02 | yes | Given the router fake with the pinned host key, when verification runs, then one key login succeeds (plus one JSON-RPC login only when a read is on JSON-RPC) and both key files are unchanged. |
-| AT-MIG-21 | FR-39.8, NFR-5.80; P-MIG-37 | migration | M2 | M2-02 | yes | Given verification with fakes and HiBoost off, when it runs, then the router sees its stated logins, and Deco, HiBoost and Alarm.com see nothing. |
+| AT-MIG-21 | FR-39.8, NFR-5.80; P-MIG-37 | migration | M2 | M2-02 | yes | Given verification with fakes and HiBoost off, when it runs, then the router sees its stated logins, and Deco, HiBoost and home security see nothing; with HiBoost on in shadow mode it still sees nothing and its result is `postponed`. |
 | AT-MIG-22 | FR-39.8, FR-16.12, NFR-5.80; P-MIG-37 | migration | M2 | M2-02 | yes | Given the supervised Deco check, when I run it, then the fake sees one login and no write and the adapter is off afterwards; it refuses if a Deco login happened in the last hour or v1's log shows a lockout. |
-| AT-MIG-23 | FR-40.1, FR-8.2 | migration | M2 | M2-17 | yes | Given parallel-run mode for 24 simulated hours, when fakes count calls, then Deco gets none, presence cycles are no more frequent than v1's interval, and no write reaches any fake. |
+| AT-MIG-23 | FR-40.1, FR-8.2 | migration | M2 | M2-17 | yes | Given parallel-run mode for 24 simulated hours, when fakes count calls, then Deco and HiBoost (enabled) get none, presence cycles are no more frequent than v1's interval, and no write reaches any fake. |
 | AT-MIG-24 | FR-40.3; P-MIG-01, P-MIG-22 | migration | M2 | M2-17 | yes | Given one device only in v2, one v1-online MAC absent in v2 beyond the window, and one v1 reservation missing on the router, when the comparison runs, then all three are listed and presence parity is red. |
 | AT-MIG-25 | FR-40.4 | migration | M4 | M4-05 | yes | Given a parity row with a failing test, when cutover runs, then it refuses before any step and names the row. |
-| AT-MIG-26 | FR-40.6 | migration | M4 | M4-05 | yes | Given green preconditions in the harness, when cutover runs, then the steps run in order, Deco polling starts only after v1 is confirmed stopped, no cloud service is contacted, and one audit entry marks cutover. (tightened) |
+| AT-MIG-26 | FR-40.6 | migration | M4 | M4-05 | yes | Given green preconditions in the harness, when cutover runs, then the steps run in order, Deco and enabled HiBoost polling start only after v1 is confirmed stopped, no other cloud service is contacted, and one audit entry marks cutover. (tightened) |
 | AT-MIG-27 | FR-40.7 | migration | M4 | M4-05 | yes | Given any cutover step failing, when it fails, then the completed steps are reversed and v1 runs. |
 | AT-MIG-28 | reserved | n/a | n/a | n/a | n/a | Removed in scope change 2; id reserved (account link step of cutover). |
-| AT-MIG-29 | FR-40.9 | migration | M4 | M4-05 | yes | Given a completed cutover and v2-only changes, when rollback runs, then v1 runs, v2 is stopped in parallel-run mode, every change is listed, all within 10 minutes. |
+| AT-MIG-29 | FR-40.9 | migration | M4 | M4-05 | yes | Given a completed cutover and v2-only changes, when rollback runs, then v1 runs, v2 is stopped in parallel-run mode, every change is listed, all within 10 minutes; a v1 agent that was not loaded before cutover stays stopped, and a cutover killed after v1 was stopped can be rolled back too. (tightened) |
 | AT-MIG-30 | FR-40.10 | migration | M4 | M4-05 | yes | Given a rollback and new v1 rows during it, when cutover runs again, then v2 keeps its own edits and imports v1's new rows. |
 | AT-MIG-31 | FR-40.5 | migration | M4 | M4-05 | yes | Given no successful rollback rehearsal on record, when cutover runs, then it refuses. |
 | AT-MIG-32 | FR-40.11 | migration | M4 | M4-05 | yes | Given retirement before the stable period, when it runs, then it refuses; after it, the plists are archived, the archive opens read-only with zero credential rows, and each removal asked me first. |
 | AT-MIG-33 | FR-39.9 | migration | M4 | M4-05 | yes | Given the harness from plan to cutover, when the only inputs are the confirmations of section 1, then it completes with no prompt for a password, cookie, token or key. |
 | AT-MIG-34 | FR-38.11; P-MIG-26 | migration | M2 | M2-01 | yes | Given HiBoost off and the full scenario's booster history, when the import runs twice, then one archive file holds every row, its row count and checksum are in the report, the gzip read-back matches both, and no v2 table holds booster data. |
-| AT-MIG-35 | FR-39.10, NFR-5.80; P-MIG-40 | migration | M2 | M2-02 | yes | Given HiBoost off and canaries in the HiBoost and Alarm.com credentials, when the credential and verify steps run, then both items exist with status `migrated (dormant)` and the HiBoost and Alarm.com fakes record zero calls. |
+| AT-MIG-35 | FR-39.10, NFR-5.80; P-MIG-40 | migration | M2 | M2-02 | yes | Given HiBoost off and canaries in the HiBoost and home security credentials, when the credential and verify steps run, then both items exist with status `migrated (dormant)` and the HiBoost and home security fakes record zero calls. |
 | AT-MIG-36 | FR-40.6, FR-40.9, FR-16.12 | migration | M4 | M2-02, M4-05 | yes | Given a completed cutover, when rollback, cutover, the rehearsal or the Deco check is run without the PIN, or during a PIN lockout, then it refuses before any step and names the PIN rule. |
 | AT-MIG-37 | FR-39.11 | migration | M2 | M2-02 | yes | Given `CHESTER_SSH_PASSWORD` set in the v1 environment, when credentials migrate, then `router/ssh_password` exists with its canary's fingerprint and the key reinstall handler uses it; given it unset, then the item is absent and the handler uses `router/password`. |
 | AT-MIG-38 | FR-38.20, FR-38.5 | migration | M2 | M2-01 | yes | Given tables whose naive timestamps match zoned values written in the same minute under UTC, and one table that fits neither UTC nor local time, when the plan runs, then it reports UTC per table and stops with a finding for the misfit table unless I pass a naive-time choice. |
 | AT-MIG-39 | FR-38.19 | migration | M2 | M2-01 | yes | Given every v1 device with type `unknown` plus one device with an unlisted type, when imported, then the `unknown` devices keep `unknown`, the other becomes `other` with tag `v1-type:<value>`, and the type list is unchanged. |
 | AT-MIG-40 | FR-38.4 | migration | M2+ | M2-01, M2-02, M2-17, M4-05 | yes | Given each migration step (plan, snapshot, import, credentials, verify, compare, cutover, rollback), when it ends, then it writes a report with names, counts, checksums and statuses and no secret, and a failing verification ends the step with its documented exit code instead of a warning. (added in test plan) |
 | AT-MIG-41 | FR-38.8 | migration | M2 | M2-01 | yes | Given v1 Deco names and v1 `alexa_name` values, when imported, then the Deco names become suggestions with source `deco`, the report lists the `alexa_*` columns by name as `not migrated`, and no `alexa_name` value appears in v2. (added in test plan) |
-| AT-MIG-42 | FR-38.12 | migration | M2 | M2-01 | yes | Given an empty `device_groups` table, 40 rows in `alexa_devices` and, in the `malformed` scenario, 3 Alarm.com rows, when imported, then the empty table imports cleanly, the report lists the Alexa rows as `not migrated` with their count, and the 3 Alarm.com rows are archived without the `raw_data` column. (added in test plan) |
+| AT-MIG-42 | FR-38.12 | migration | M2 | M2-01 | yes | Given an empty `device_groups` table, 40 rows in `alexa_devices` and, in the `malformed` scenario, 3 home security rows, when imported, then the empty table imports cleanly, the report lists the Alexa rows as `not migrated` with their count, and the 3 home security rows are archived without the `raw_data` column. (added in test plan) |
 | AT-MIG-43 | FR-38.13 | migration | M2 | M2-01 | yes | Given v1 polling, subnet, router, latency and speed test settings and a HiBoost poll interval, when imported, then the mapped values become database overrides or entries in `settings-proposed.toml`, an existing `settings.toml` is not overwritten, the HiBoost poll interval is carried only while HiBoost is on, and `integrations.hiboost.enabled` is unchanged. (added in test plan) |
 | AT-MIG-44 | FR-38.14 | migration | M2 | M2-01 | yes | Given the `full` scenario, when imported, then `speed_insights` (500 rows) and the local service tables (500 and 5,000 rows) are listed in the report with counts and reason, and nothing from them is written. (added in test plan) |
 | AT-MIG-45 | FR-38.15 | migration | M2 | M2-01 | yes | Given the `malformed` scenario, when imported, then every table balances (source rows equal imported plus archived plus merged plus skipped plus rejected plus not migrated) with every reject reason present, and a forced imbalance exits 11. (added in test plan) |
@@ -673,6 +673,8 @@ Every test of every component PRD appears below in PRD order, followed by the te
 | AT-MIG-52 | NFR-3.80 | migration/perf | M2 | M2-01 | yes | Given the `full` synthetic scenario, when a full import and then an incremental import run, then they finish in under 5 minutes and under 1 minute respectively. (added in test plan) |
 | AT-MIG-53 | reserved | n/a | n/a | n/a | n/a | Merged into AT-CELL-51; id reserved. |
 | AT-MIG-54 | FR-38.5 | migration | M2 | M2-01 | yes | Given synthetic v1 databases that record migrations 001 only, 001 to 012, and 001 to 019, when the plan and the import run on each, then the plan has no schema finding, tables and columns that a database does not have yet count as empty, and every import report balances. (added in test plan) |
+| AT-MIG-55 | FR-38.3 | migration | M2 | M2-01 | yes | Given `hs migrate snapshot --pause-v1` killed after v1's agents stop, or a pause whose read fails, when the pause ends or is run again, then v1 runs, every agent is loaded and enabled or disabled as it was before the first pause, and no record is left; given a v1 that is already stopped, when a pause is asked for, then it refuses, changes no agent and leaves no record; given a v1 whose commits reach only its WAL, when it is started again, then it counts as healthy; given a killed pause that is run again while the v2 lock is held or the audit write fails, then v1 is restored from the record, and the record is kept until v1 is healthy; every pause that stopped v1 has its `migration.pause` audit entries. (added in test plan) |
+| AT-MIG-56 | FR-40.7, FR-40.9 | migration | M4 | M4-05 | yes | Given a cutover that failed and was reversed, when v1's agents change and a second cutover is rolled back, then the cutover time and the agents are those of the second one; given an agent that was not loaded or was disabled before, when a rollback, a rehearsal or a reversed cutover ends, then it is as it was, also after the next login; given a cutover, rehearsal or pause that was killed after v1 stopped, then a new cutover refuses and names the rollback, and the rollback starts v1; given a v1 that is stopped before a cutover or rehearsal stops it, then the command fails, changes no agent and leaves no record. (added in test plan) |
 
 ## 5. Traceability matrix
 
@@ -719,9 +721,9 @@ Built by inverting the Proves column of section 4, so the two cannot disagree. "
 | FR-35 | FR-35.1 to FR-35.4 | 5 tests | every active sub-ID covered |
 | FR-36 | FR-36.1 to FR-36.27 | 30 tests | every active sub-ID covered |
 | FR-37 | FR-37.1 to FR-37.5 | 5 tests | every active sub-ID covered |
-| FR-38 | FR-38.1 to FR-38.20 | 29 tests | every active sub-ID covered |
+| FR-38 | FR-38.1 to FR-38.20 | 30 tests | every active sub-ID covered |
 | FR-39 | FR-39.1 to FR-39.11 | 15 tests | every active sub-ID covered |
-| FR-40 | FR-40.1 to FR-40.12 (FR-40.2 and FR-40.8 reserved) | 19 tests | every active sub-ID covered |
+| FR-40 | FR-40.1 to FR-40.12 (FR-40.2 and FR-40.8 reserved) | 21 tests | every active sub-ID covered |
 
 | Parent ID | Component sub-IDs | Tests |
 |---|---|---|
@@ -999,7 +1001,7 @@ Built by inverting the Proves column of section 4, so the two cannot disagree. "
 | FR-25.18 | When the detectors first run (milestone M5), they run once over the last 30 days of the history imported from v1 ... | AT-INS-18 |  |
 | FR-26.1 | The model layer is off by default | AT-INS-19 |  |
 | FR-26.2 | The endpoint is Ollama on loopback (default `http://127.0.0.1:11434`, configurable) | AT-INS-20 |  |
-| FR-26.3 | Model sizing: a 27B-class model is planned for the Mac Studio; smaller models are acceptable before then | AT-INS-34 (added) | gap in the PRD, filled |
+| FR-26.3 | Model sizing: a 27B-class model is the target when the host has enough memory; smaller models are acceptable | AT-INS-34 (added) | gap in the PRD, filled |
 | FR-26.4 | The model only explains findings and writes the weekly summary | AT-INS-35 (added) | gap in the PRD, filled |
 | FR-26.5 | Inputs are minimized: the prompt contains only the finding (or the weekly facts), the rule text, the evidence values ... | AT-INS-36 (added) | gap in the PRD, filled |
 | FR-26.6 | Inputs are redacted: no secrets (NFR-2 canaries), no MAC addresses (replaced by friendly names or stable tokens such ... | AT-INS-21 |  |
@@ -1142,7 +1144,7 @@ Built by inverting the Proves column of section 4, so the two cannot disagree. "
 |---|---|---|---|
 | FR-38.1 | No migration step writes, renames, changes permissions on or deletes any file of v1 (its tree, its data directory ... | AT-MIG-01 |  |
 | FR-38.2 | The v1 database is read only through a consistent snapshot taken while v1 keeps running, never by queries against ... | AT-MIG-03 |  |
-| FR-38.3 | Every step is idempotent and resumable: re-running a finished step changes nothing, and re-running an interrupted ... | AT-MIG-11, AT-MIG-12 |  |
+| FR-38.3 | Every step is idempotent and resumable: re-running a finished step changes nothing, and re-running an interrupted ... | AT-MIG-11, AT-MIG-12, AT-MIG-55 (added) |  |
 | FR-38.4 | Every step ends with its own verification and a report that contains names, counts, checksums and statuses, never a ... | AT-MIG-40 (added) | gap in the PRD, filled |
 | FR-38.5 | A preflight plan finds v1 (default path configurable), decides which database the running v1 uses, checks the schema ... | AT-MIG-02, AT-MIG-13, AT-MIG-38, AT-MIG-54 (added) |  |
 | FR-38.6 | Every v1 device becomes a v2 device keyed by its normalized MAC. v1 rows whose MACs differ only in case or ... | AT-PRES-32, AT-MIG-04, AT-MIG-06 |  |
@@ -1169,20 +1171,20 @@ Built by inverting the Proves column of section 4, so the two cannot disagree. "
 | FR-39.7 | v1's security PIN, if set and if it meets the platform rule (at least 6 digits, FR-28.8), becomes the v2 PIN hash | AT-MIG-19 |  |
 | FR-39.8 | After migration, each active integration proves it can authenticate within its budget: router SSH (and JSON-RPC when ... | AT-MESH-24, AT-MIG-20, AT-MIG-21, AT-MIG-22 |  |
 | FR-39.9 | The whole path from plan to cutover asks me for no password, token or key | AT-MIG-33 | also OWN-04 |
-| FR-39.10 | The HiBoost (while off) and Alarm.com credentials move into the Keychain as dormant items (status `migrated (dormant)`), listed ... | AT-MIG-14, AT-MIG-35 |  |
+| FR-39.10 | The HiBoost (while off) and home security credentials move into the Keychain as dormant items (status `migrated (dormant)`), listed ... | AT-MIG-14, AT-MIG-35 |  |
 | FR-39.11 | If v1 has a separate router SSH password (`CHESTER_SSH_PASSWORD` set; v1 then uses it instead of the router password ... | AT-CELL-07, AT-MIG-37 |  |
-| FR-40.1 | While v1 runs, v2 does not poll the Deco (except the supervised check), does not poll the router faster than v1 ... | AT-MESH-23, AT-CELL-12, AT-CELL-27, AT-UI-30, AT-MIG-23 |  |
+| FR-40.1 | While v1 runs, v2 does not poll the Deco (except the supervised check) or HiBoost (even when it is on), does not poll the router faster than v1 ... | AT-MESH-23, AT-CELL-12, AT-CELL-27, AT-CELL-47, AT-UI-30, AT-MIG-23 |  |
 | FR-40.2 | Removed in scope change 1 (parallel booster reads) | none | reserved (scope change 1) |
 | FR-40.3 | A comparison report shows device lists, presence agreement within the presence window, names and notes, speed ... | AT-MIG-24 | also LIVE-14 |
 | FR-40.4 | The parallel run lasts at least 7 days by default; I decide the length | AT-MIG-25, AT-MIG-49 (added) | also LIVE-14 |
 | FR-40.5 | Rollback is rehearsed at least once before cutover, end to end, in a window I choose | AT-MIG-31 | also LIVE-16 |
 | FR-40.6 | Cutover is one command with ordered steps: final credential re-sync, stop v1 without uninstalling it, final ... | AT-MESH-25, AT-MIG-26, AT-MIG-36, AT-MIG-50 (added) | also LIVE-18 |
-| FR-40.7 | If any cutover step fails, the steps already done are reversed automatically and v1 runs again | AT-MIG-27 |  |
+| FR-40.7 | If any cutover step fails, the steps already done are reversed automatically and v1 runs again | AT-MIG-27, AT-MIG-56 (added) |  |
 | FR-40.8 | Removed in scope change 2; id reserved | none | reserved (scope change 2) |
-| FR-40.9 | Rollback is one command that stops v2 and starts v1's services ... | AT-MIG-29, AT-MIG-36 |  |
+| FR-40.9 | Rollback is one command that stops v2 and starts v1's services ... | AT-MIG-29, AT-MIG-36, AT-MIG-56 (added) |  |
 | FR-40.10 | After a rollback, the next cutover keeps v2's own changes and imports what v1 recorded in the meantime | AT-MIG-07, AT-MIG-30 |  |
 | FR-40.11 | Retirement, after a stable period (default 30 days, my decision), archives v1's LaunchAgents and an archive copy of ... | AT-MIG-32 | also OWN-13 |
-| FR-40.12 | Retirement lists which credentials the committed key protected and offers rotation at my own pace; rotation is never ... | AT-MIG-51 (added) | gap in the PRD, filled |
+| FR-40.12 | Retirement lists the migrated credentials and offers optional rotation at my own pace; rotation is never ... | AT-MIG-51 (added) | gap in the PRD, filled |
 | NFR-2.80 | No v1 secret, in any encoding the redactor knows, appears in command output, logs, reports, the plan file, snapshot ... | AT-MIG-18 |  |
 | NFR-2.81 | Snapshots written to disk hold no credential rows; reads of credential rows happen in memory only | AT-MIG-03 |  |
 | NFR-3.80 | A full import of the `full` synthetic scenario takes under 5 minutes on the host Mac; an incremental import under 1 minute | AT-MIG-52 (added) | gap in the PRD, filled |
@@ -1190,7 +1192,7 @@ Built by inverting the Proves column of section 4, so the two cannot disagree. "
 
 ### 5.4 Gaps found and filled, and test counts
 
-Some component requirement IDs had no acceptance test in their PRD; each active one now has at least one test added by this plan (marked "gap in the PRD, filled" above). Further tests were added where a PRD test covered only part of its requirement's acceptance criterion (for example AT-PRES-47 for the second case of FR-5.2), and for cross-cutting properties that no PRD test stated (AT-PLAT-81 to AT-PLAT-83), plus AT-PLAT-84 so that work unit M0-06 has an acceptance test, and AT-PLAT-85 for the first credential entry rule of platform FR-28.9. AT-MIG-54 covers the range of v1 schemas the importer accepts, and AT-PLAT-86 the two settings that have no default. The cellular PRD defines AT-CELL-46 to AT-CELL-51 for the optional HiBoost integration (scope change 2). Two requirements are proven only by live checks, because they need the real network or a runtime upgrade on the Mac: NFR-1.63 (LIVE-06) and NFR-9.62 (LIVE-22). The manual rubric items of FR-26.14 and FR-26.15 are owner-judged (OWN-09); their automatic parts are tested.
+Some component requirement IDs had no acceptance test in their PRD; each active one now has at least one test added by this plan (marked "gap in the PRD, filled" above). Further tests were added where a PRD test covered only part of its requirement's acceptance criterion (for example AT-PRES-47 for the second case of FR-5.2), and for cross-cutting properties that no PRD test stated (AT-PLAT-81 to AT-PLAT-83), plus AT-PLAT-84 so that work unit M0-06 has an acceptance test, and AT-PLAT-85 for the first credential entry rule of platform FR-28.9. AT-MIG-55 and AT-MIG-56 cover the way back to v1 after an interrupted pause or cutover. AT-MIG-54 covers the range of v1 schemas the importer accepts, and AT-PLAT-86 the two settings that have no default. The cellular PRD defines AT-CELL-46 to AT-CELL-51 for the optional HiBoost integration (scope change 2). Two requirements are proven only by live checks, because they need the real network or a runtime upgrade on the Mac: NFR-1.63 (LIVE-06) and NFR-9.62 (LIVE-22). The manual rubric items of FR-26.14 and FR-26.15 are owner-judged (OWN-09); their automatic parts are tested.
 
 | Area | IDs in range | Removed (reserved) | From the PRD (active) | Added in this plan | Active tests |
 |---|---|---|---|---|---|
@@ -1202,8 +1204,8 @@ Some component requirement IDs had no acceptance test in their PRD; each active 
 | INS | 01 to 40 | 2 | 25 | 13 | 38 |
 | PLAT | 01 to 86 | 0 | 37 | 49 | 86 |
 | UI | 01 to 41 | 0 | 34 | 7 | 41 |
-| MIG | 01 to 54 | 3 | 37 | 14 | 51 |
-| total | | 64 | 263 | 151 | 414 |
+| MIG | 01 to 56 | 3 | 37 | 16 | 53 |
+| total | | 64 | 263 | 153 | 416 |
 
 ### 5.5 Registry of allocated IDs
 
@@ -1263,10 +1265,10 @@ The rows and their "Proven by" sets are the [migration PRD](../prd/components/PR
 | P-MIG-34 | Starts at login, restarts on failure, health check | AT-PLAT-02, AT-PLAT-03, AT-EVT-29 | | AT-PLAT-38 (one process after install), AT-PLAT-39 (restart and crash-loop hold) | weak: no cited test covers restart on failure |
 | P-MIG-35 | Every reachable v1 page has a v2 page | AT-UI-31 | | none | covered |
 | P-MIG-36 | All v1 data carried, with a verification report | AT-MIG-04 to AT-MIG-12 (AT-MIG-10 removed) | LIVE-09 | AT-MIG-45, AT-MIG-47 | covered |
-| P-MIG-37 | Every credential carried; each integration authenticates | AT-MIG-14 to AT-MIG-22 | verification report (LIVE-09, LIVE-10) | AT-MIG-48 | covered |
+| P-MIG-37 | Every credential carried; each integration authenticates | AT-MIG-14 to AT-MIG-22 | verification report (LIVE-09, LIVE-10); an enabled HiBoost passes as `postponed` when its Keychain item is present | AT-MIG-48 | covered |
 | P-MIG-38 | Router SSH key and pinned host key keep working | AT-MIG-20 | verification report (LIVE-09) | none | covered |
 | P-MIG-39 | Account link of the voice skill | removed | | none | Removed in scope change 2; id reserved |
-| P-MIG-40 | HiBoost and Alarm.com credentials carried as dormant items | AT-MIG-14, AT-MIG-35 | | none | covered |
+| P-MIG-40 | HiBoost and home security credentials carried as dormant items | AT-MIG-14, AT-MIG-35 | | none | covered |
 | P-MIG-41 | Name sync from the v1 baseline | AT-ALX-30, AT-ALX-31, AT-ALX-33, AT-ALX-34 | first check after import (LIVE-11) | none | covered |
 
 Result: no active P-MIG row lacks a test. Six rows (P-MIG-03, P-MIG-09, P-MIG-11, P-MIG-15, P-MIG-33 and P-MIG-34) have original proofs that do not test the capability named in the row; the additions above fix that.
@@ -1360,10 +1362,10 @@ Parent exit: import report clean; every active integration authenticates with mi
 
 | Part | Required |
 |---|---|
-| New acceptance tests (121) | AT-PRES-06, AT-PRES-15, AT-PRES-19, AT-PRES-28, AT-PRES-32, AT-PRES-33, AT-PRES-46, AT-PRES-48; AT-EVT-30; AT-MESH-01 to AT-MESH-13, AT-MESH-20, AT-MESH-21, AT-MESH-23, AT-MESH-24, AT-MESH-26, AT-MESH-27, AT-MESH-30 to AT-MESH-33, AT-MESH-35 to AT-MESH-38, AT-MESH-43 to AT-MESH-45; AT-CELL-01 to AT-CELL-03, AT-CELL-08, AT-CELL-13 to AT-CELL-18, AT-CELL-24 to AT-CELL-28, AT-CELL-31, AT-CELL-33, AT-CELL-35, AT-CELL-38 to AT-CELL-42, AT-CELL-44 to AT-CELL-51; AT-ALX-30 to AT-ALX-32, AT-ALX-37; AT-PLAT-25, AT-PLAT-37, AT-PLAT-52, AT-PLAT-61, AT-PLAT-72, AT-PLAT-85; AT-UI-11, AT-UI-23; AT-MIG-01 to AT-MIG-09, AT-MIG-11 to AT-MIG-24, AT-MIG-34, AT-MIG-35, AT-MIG-37 to AT-MIG-48, AT-MIG-52, AT-MIG-54 |
+| New acceptance tests (122) | AT-PRES-06, AT-PRES-15, AT-PRES-19, AT-PRES-28, AT-PRES-32, AT-PRES-33, AT-PRES-46, AT-PRES-48; AT-EVT-30; AT-MESH-01 to AT-MESH-13, AT-MESH-20, AT-MESH-21, AT-MESH-23, AT-MESH-24, AT-MESH-26, AT-MESH-27, AT-MESH-30 to AT-MESH-33, AT-MESH-35 to AT-MESH-38, AT-MESH-43 to AT-MESH-45; AT-CELL-01 to AT-CELL-03, AT-CELL-08, AT-CELL-13 to AT-CELL-18, AT-CELL-24 to AT-CELL-28, AT-CELL-31, AT-CELL-33, AT-CELL-35, AT-CELL-38 to AT-CELL-42, AT-CELL-44 to AT-CELL-51; AT-ALX-30 to AT-ALX-32, AT-ALX-37; AT-PLAT-25, AT-PLAT-37, AT-PLAT-52, AT-PLAT-61, AT-PLAT-72, AT-PLAT-85; AT-UI-11, AT-UI-23; AT-MIG-01 to AT-MIG-09, AT-MIG-11 to AT-MIG-24, AT-MIG-34, AT-MIG-35, AT-MIG-37 to AT-MIG-48, AT-MIG-52, AT-MIG-54, AT-MIG-55 |
 | Legs required here (tests whose main milestone differs) | AT-ALX-36 (alert), AT-UI-33 (summary) |
 | Cross-cutting groups (section 3) | all of section 3; the canary run now covers the migration outputs (AT-MIG-18) and the new adapters; 3.3 adds the Deco, JSON-RPC and HiBoost budgets |
-| Live checks (Appendix B) | LIVE-07 for `deco` (inside the supervised login), `speedtest` and, only if the owner enables it, `hiboost`, LIVE-08 (plan against the real v1), LIVE-09 (import, credentials and verify), LIVE-10 (supervised Deco verification), LIVE-11 (baseline reproduced), LIVE-12 (one real speed test), LIVE-13 (M2-13 read-only rename spike); from here on, the daily comparisons of LIVE-14 run with `hs migrate compare` (M2-17) |
+| Live checks (Appendix B) | LIVE-07 for `deco` (inside the supervised login) and `speedtest`, LIVE-08 (plan against the real v1), LIVE-09 (import, credentials and verify), LIVE-10 (supervised Deco verification), LIVE-11 (baseline reproduced), LIVE-12 (one real speed test), LIVE-13 (M2-13 read-only rename spike); from here on, the daily comparisons of LIVE-14 run with `hs migrate compare` (M2-17) |
 | Owner checks (Appendix B) | OWN-03 (name baseline review), OWN-04 (no re-entry so far) |
 
 ### 8.4 M3 Controls
@@ -1384,9 +1386,9 @@ Parent exit: v1 stopped; rollback rehearsed; after cutover, every control proven
 
 | Part | Required |
 |---|---|
-| New acceptance tests (15) | AT-MESH-25; AT-CELL-43; AT-UI-31; AT-MIG-25 to AT-MIG-27, AT-MIG-29 to AT-MIG-33, AT-MIG-36, AT-MIG-49 to AT-MIG-51 |
+| New acceptance tests (16) | AT-MESH-25; AT-CELL-43; AT-UI-31; AT-MIG-25 to AT-MIG-27, AT-MIG-29 to AT-MIG-33, AT-MIG-36, AT-MIG-49 to AT-MIG-51, AT-MIG-56 |
 | Cross-cutting groups (section 3) | all of section 3 |
-| Live checks (Appendix B) | LIVE-14 (daily compares, 3 green days), LIVE-16 (rehearsal), LIVE-17 (full run on the Mac and `hs migrate parity`), LIVE-18 (cutover), LIVE-06 repeated for the cutover checklist, and after cutover LIVE-19 (the live control proofs of the parent exit; it also records the write fixtures, spec 4.6) |
+| Live checks (Appendix B) | LIVE-14 (daily compares, 3 green days), LIVE-16 (rehearsal), LIVE-17 (full run on the Mac and `hs migrate parity`), LIVE-18 (cutover), LIVE-06 repeated for the cutover checklist, and after cutover LIVE-19 (the live control proofs of the parent exit; it also records the write fixtures, spec 4.6) and LIVE-07 for `hiboost`, if it is enabled |
 | Owner checks (Appendix B) | OWN-08 (parity review), OWN-04 (no re-entry through cutover); after the milestone: OWN-12 (30 days without a TP-Link lockout), OWN-13 (retirement decision) |
 
 ### 8.6 M5 Insights and agents
@@ -1465,7 +1467,7 @@ Generated from the Work units column of section 4. A unit's acceptance commands 
 | M1-14 | AT-EVT-29, AT-EVT-34, AT-EVT-37; AT-PLAT-20, AT-PLAT-77; AT-UI-02, AT-UI-03, AT-UI-08, AT-UI-22, AT-UI-38 |
 | M1-15 | AT-PRES-20, AT-PRES-22, AT-PRES-35, AT-PRES-42, AT-PRES-45, AT-PRES-50, AT-PRES-59; AT-UI-02, AT-UI-03, AT-UI-07, AT-UI-08, AT-UI-22, AT-UI-29, AT-UI-40 |
 | M1-16 | AT-PRES-30, AT-PRES-58; AT-UI-27, AT-UI-28 |
-| M2-01 | AT-PRES-32, AT-PRES-33; AT-EVT-30; AT-CELL-26, AT-CELL-43; AT-ALX-30; AT-INS-18; AT-PLAT-25; AT-MIG-01 to AT-MIG-09, AT-MIG-11 to AT-MIG-13, AT-MIG-34, AT-MIG-38 to AT-MIG-47, AT-MIG-52, AT-MIG-54 |
+| M2-01 | AT-PRES-32, AT-PRES-33; AT-EVT-30; AT-CELL-26, AT-CELL-43; AT-ALX-30; AT-INS-18; AT-PLAT-25; AT-MIG-01 to AT-MIG-09, AT-MIG-11 to AT-MIG-13, AT-MIG-34, AT-MIG-38 to AT-MIG-47, AT-MIG-52, AT-MIG-54, AT-MIG-55 |
 | M2-02 | AT-PLAT-52, AT-PLAT-85; AT-MIG-01, AT-MIG-14 to AT-MIG-22, AT-MIG-35 to AT-MIG-37, AT-MIG-40, AT-MIG-48 |
 | M2-03 | AT-CELL-01 to AT-CELL-03, AT-CELL-24, AT-CELL-28, AT-CELL-31, AT-CELL-33, AT-CELL-35, AT-CELL-45; AT-PLAT-21 |
 | M2-04 | AT-CELL-13 to AT-CELL-18, AT-CELL-27, AT-CELL-39 to AT-CELL-42, AT-CELL-44 |
@@ -1487,7 +1489,7 @@ Generated from the Work units column of section 4. A unit's acceptance commands 
 | M3-07 | AT-MESH-14; AT-PLAT-12, AT-PLAT-36; AT-UI-01 to AT-UI-03, AT-UI-12 to AT-UI-16, AT-UI-22, AT-UI-30, AT-UI-32, AT-UI-36, AT-UI-41 |
 | M3-08 | AT-ALX-33, AT-ALX-36; AT-UI-33, AT-UI-34 |
 | M3-09 | AT-MESH-28, AT-MESH-29; AT-ALX-34, AT-ALX-35, AT-ALX-38, AT-ALX-50; AT-UI-34 |
-| M4-05 | AT-MESH-25; AT-CELL-43; AT-UI-31; AT-MIG-01, AT-MIG-25 to AT-MIG-27, AT-MIG-29 to AT-MIG-33, AT-MIG-36, AT-MIG-40, AT-MIG-49 to AT-MIG-51 |
+| M4-05 | AT-MESH-25; AT-CELL-43; AT-UI-31; AT-MIG-01, AT-MIG-25 to AT-MIG-27, AT-MIG-29 to AT-MIG-33, AT-MIG-36, AT-MIG-40, AT-MIG-49 to AT-MIG-51, AT-MIG-56 |
 | M5-01 | AT-PRES-45; AT-EVT-08, AT-EVT-33; AT-INS-01 to AT-INS-06, AT-INS-09 to AT-INS-18, AT-INS-28 to AT-INS-33, AT-INS-39 |
 | M5-02 | AT-INS-19 to AT-INS-25, AT-INS-27, AT-INS-34 to AT-INS-40; AT-PLAT-21 |
 | M5-03 | AT-PRES-20, AT-PRES-35, AT-PRES-48; AT-EVT-29, AT-EVT-34; AT-MESH-14, AT-MESH-19; AT-CELL-48; AT-ALX-31; AT-INS-24, AT-INS-26; AT-PLAT-12, AT-PLAT-13, AT-PLAT-37, AT-PLAT-61, AT-PLAT-65, AT-PLAT-66, AT-PLAT-83 |
@@ -1505,9 +1507,9 @@ Live checks run on the owner's Mac against real systems, never in CI, each only 
 | LIVE-04 | Keychain round trip with `HS_KEYCHAIN_TESTS=1` and the test-only service name `homesentinel-v2-test` (spec 8.4), and the 24-hour no-prompt soak after install (AT-PLAT-34) | none external | FR-29.4; ADR 0003 | M0 |
 | LIVE-05 | `hs doctor` on the Mac: listeners on loopback only (`lsof`), `tailscale serve` targets the proxy listener, the stored Tailscale daemon path and team identifier match the running daemon, no Funnel | local only | NFR-1.60, FR-28.1, FR-28.2; spec Appendix A items 3 and 12 | M0 |
 | LIVE-06 | Port scan from another overlay node (only the proxy answers on 443) and from the internet (nothing answers); results recorded in the cutover checklist | none | NFR-1.63; G3 | M0, repeated at M4 |
-| LIVE-07 | Fixture recording with `tools/record_fixtures.py` per adapter; the Deco recording happens inside the supervised verification login | within each adapter's budget | NFR-7.60 | M1 (router, arp), M2 (others) |
+| LIVE-07 | Fixture recording with `tools/record_fixtures.py` per adapter; the Deco recording happens inside the supervised verification login | within each adapter's budget | NFR-7.60 | M1 (router, arp), M2 (others), M4 (`hiboost`, if it is enabled, only after cutover, FR-39.8) |
 | LIVE-08 | `hs migrate plan` against the real v1 (`tests/migration/test_live_plan.py`) | read-only; in-memory snapshot | FR-38.5 | M2 |
-| LIVE-09 | Real import, credential migration (PIN plus `migrate`, or `migrate` before any PIN) and `hs migrate verify`; router `ok`, HiBoost (while off) and Alarm.com `dormant`, Alexa data listed as `not migrated`; no prompt for any secret | 1 SSH login, no other login (plus 1 HiBoost login if it is enabled) | FR-38, FR-39; P-MIG-36 to P-MIG-38, P-MIG-40 | M2 |
+| LIVE-09 | Real import, credential migration (PIN plus `migrate`, or `migrate` before any PIN) and `hs migrate verify`; router `ok`, HiBoost `dormant` (or `postponed` if it is enabled), home security `dormant`, Alexa data listed as `not migrated`; no prompt for any secret | 1 SSH login, no other login | FR-38, FR-39; P-MIG-36 to P-MIG-38, P-MIG-40 | M2 |
 | LIVE-10 | `hs migrate verify --deco` at a quiet time (PIN, then `deco`) | exactly 1 Deco login; refused within an hour of another Deco login or after a v1 lockout | FR-16.12, FR-39.8, NFR-5.80 | M2 |
 | LIVE-11 | First drift check after the real import reproduces the v1 name baseline (the counts equal those of the import report) | stored data only | FR-22.22; P-MIG-41 | M2 |
 | LIVE-12 | One on-demand speed test on the real gateway in shadow mode | one test (cellular data) | FR-19.4, FR-19.10 | M2 |
@@ -1516,7 +1518,7 @@ Live checks run on the owner's Mac against real systems, never in CI, each only 
 | LIVE-15 | Removed in scope change 2; id reserved | none | none | none |
 | LIVE-16 | Rollback rehearsal `hs migrate cutover --rehearsal` in a window the owner picks, at least an hour after the last Deco login | the cutover's calls, then the rollback's | FR-40.5 | M4 |
 | LIVE-17 | Full test run on the Mac with JUnit output (including `macos`) and `hs migrate parity --results` | none external | G1; FR-40.4 | M4 |
-| LIVE-18 | `hs migrate cutover` (PIN, then `cutover`) | the cutover's calls (1 Deco login, 1 router SSH login) | FR-40.6 | M4 |
+| LIVE-18 | `hs migrate cutover` (PIN, then `cutover`) | the cutover's calls (1 Deco login, 1 router SSH login and, if it is enabled, 1 HiBoost login) | FR-40.6 | M4 |
 | LIVE-19 | After cutover: one DHCP reservation added and removed (`verified`), steering if the capability is supported, one single-satellite reboot, the first supervised Deco name apply (proves or refutes the persistent path across two polls); each write is recorded with `tools/record_fixtures.py`, the recordings replace the synthesized write fixtures (spec 4.6), and the contract suites run again | within the Deco and router budgets; disruptive steps with the PIN | parent M4 exit; FR-16.14, FR-18.5, FR-22.16 | M4 (post-cutover) |
 | LIVE-20 | Monthly restore drill on the Mac | local only | FR-33.4 | from M1 |
 | LIVE-21 | `hs insights eval` with the real local model | loopback Ollama only | FR-26.15, FR-26.16 | M5 |

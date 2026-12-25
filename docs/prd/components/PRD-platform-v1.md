@@ -229,7 +229,7 @@ Settings follow their mutability (spec section 9): settings with mutability `fil
 - v1 configuration from environment variables and `polling_config` (subnet, gateway address, home latency threshold, intervals, retention days) becomes typed settings; nothing secret goes into the settings file.
 - The router SSH key and pinned known-hosts file are referenced by path with permissions checked; no new key is generated.
 - `SECURITY_PIN` moves to the Keychain if it is set in v1.
-- The Alarm.com credential, and the HiBoost credential while `integrations.hiboost.enabled` is `false`, are dormant Keychain items: listed in Settings with their metadata, read by nothing, and never used for a login.
+- The home security credential, and the HiBoost credential while `integrations.hiboost.enabled` is `false`, are dormant Keychain items: listed in Settings with their metadata, read by nothing, and never used for a login.
 - The CLI token and the MCP token are new local values generated at install; neither is requested from a vendor.
 - v1's LaunchAgents and runtime folder are untouched; v2 uses its own labels, folders and port, so rollback is "stop v2, start v1".
 - The first retention run after import is a dry run (FR-34.4).

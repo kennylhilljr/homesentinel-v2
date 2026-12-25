@@ -11,7 +11,7 @@
 
 "I" and "me" in the PRDs mean the owner.
 
-> **Scope change 1 (2026-10-18).** Alarm.com (FR-24) and smart home control (the old FR-22 text) are not in v2.0. Their requirement IDs stay reserved and are not renumbered. The Alarm.com credential still migrates as a dormant Keychain item. Name sync became FR-22. Scope change 1 also removed HiBoost; scope change 2 brings it back in a smaller form.
+> **Scope change 1 (2026-10-18).** Home security (FR-24) and smart home control (the old FR-22 text) are not in v2.0. Their requirement IDs stay reserved and are not renumbered. The home security credential still migrates as a dormant Keychain item. Name sync became FR-22. Scope change 1 also removed HiBoost; scope change 2 brings it back in a smaller form.
 
 > **Scope change 2 (2026-12-24).** Alexa is removed completely: FR-21 and FR-23 are reserved, FR-22 is name sync between HomeSentinel and the Deco mesh only, and the Smart Home page is gone. HiBoost returns as an optional, read-only integration (FR-20): booster status and RF history, off by default (`integrations.hiboost.enabled`), with no controls. Milestone M4 is now "Cutover"; work units M2-08 and M4-01 to M4-04 are reserved, and M2-07 is the HiBoost read adapter. The repository is public, and Foreman builds v2 from the spec's work breakdown, one pull request per work unit.
 
@@ -27,7 +27,7 @@ v2 is a rebuild in a new repository. It keeps everything in v1 that works and ma
 
 - **Access has to be safe by design.** HomeSentinel can reboot mesh nodes and change network settings, so every request must be authenticated and nothing may be reachable from the internet.
 - **Integrations need shared limits.** Vendor accounts can lock after repeated logins, and a failure in one integration should be visible as that integration's health, not as a broken page.
-- **Incomplete features.** In v1, Wi-Fi configuration writes, "optimize network" and the "IoT network" toggle have no working path behind them, Deco renames do not persist, and some pages are not reachable from navigation.
+- **Incomplete features.** In v1, "optimize network" and the "IoT network" toggle have no working path behind them, the Wi-Fi name and password write is not proven on the real device or checked by reading it back, Deco renames do not persist, and some pages are not reachable from navigation.
 - **"AI insights" are not AI.** They are useful rule-based statistics labelled as AI.
 - **No safety net.** v2 needs CI on every change, a frontend test runner, docs checked against the code, and a tested backup and restore path.
 - **Hard for agents to work on or use.** Without a stable CLI or machine interface, agents (and I) cannot query or operate it without the web UI.
@@ -54,7 +54,7 @@ v2 is a rebuild in a new repository. It keeps everything in v1 that works and ma
 - Packet capture, deep packet inspection or traffic shaping.
 - Running on Linux servers or containers as a supported deployment (the code should stay portable, but macOS is the supported host).
 - Features v1 only pretended to have: Deco "optimize network", Deco QoS editing, the "IoT network" toggle.
-- Alexa in any form (scope change 2), Alarm.com (FR-24) and smart home control (scope change 1).
+- Alexa in any form (scope change 2), home security (FR-24) and smart home control (scope change 1).
 - HiBoost booster controls. The optional HiBoost integration (FR-20) only reads.
 
 ## 4. Users and surfaces
@@ -109,7 +109,7 @@ Numbering rule: component PRDs elaborate a global ID with sub-IDs (`FR-14.1`, `N
 - **FR-21** Removed in scope change 2; id reserved.
 - **FR-22** Name sync between HomeSentinel and the Deco mesh. HomeSentinel holds one canonical name per device; Deco client names are a source and a target. A sync view (UI, `hs sync` CLI, MCP read tool) matches devices by MAC, shows drift and proposes actions; each apply is a safe write verified by read-back, and the Deco side is report-only until a write path is verified. A daily drift check raises a low-severity alert and never renames on its own unless I enable auto-apply for that target.
 - **FR-23** Removed in scope change 2; id reserved.
-- **FR-24** Removed in scope change 1: Alarm.com. The ID is reserved; the credential migrates as a dormant Keychain item.
+- **FR-24** Removed in scope change 1: home security. The ID is reserved; the credential migrates as a dormant Keychain item.
 
 ### 5.6 Insights ([component PRD](components/PRD-insights-v1.md))
 
@@ -136,7 +136,7 @@ Numbering rule: component PRDs elaborate a global ID with sub-IDs (`FR-14.1`, `N
 ### 5.9 Migration ([component PRD](components/PRD-migration-v1.md))
 
 - **FR-38** An importer reads a consistent snapshot of the v1 database (never the live file) and loads devices, names, history, settings and time series, with a verification report of counts and checksums. v1's booster history is imported only when the HiBoost integration is enabled; otherwise it is written to a checksummed archive file.
-- **FR-39** A credential migration moves the v1 credentials of the router, Deco, HiBoost and Alarm.com into the Keychain without displaying or logging any value, then verifies each active integration can authenticate. The Alarm.com credential, and the HiBoost credential while that integration is off, are stored as dormant items, with no login.
+- **FR-39** A credential migration moves the v1 credentials of the router, Deco, HiBoost and home security into the Keychain without displaying or logging any value, then verifies each active integration can authenticate. The home security credential, and the HiBoost credential while that integration is off, are stored as dormant items, with no login.
 - **FR-40** Parallel run: v2 runs read-only alongside v1 until the parity checklist passes; cutover and rollback are single commands.
 
 ## 6. Non-functional requirements
@@ -202,7 +202,7 @@ These have defaults in the specs; I can change them before the milestone that ne
 
 1. **Repository name and visibility.** Decided 2026-12-24: `homesentinel-v2` is a public GitHub repository. No owner data, real network detail or secret goes into it.
 2. **Overlay network.** Default: Tailscale. v2 supports one overlay network.
-3. **Alarm.com.** Closed by scope change 1: not in v2.0; the credential migrates as a dormant item and no Alarm.com login happens.
+3. **Home security.** Closed by scope change 1: not in v2.0; the credential migrates as a dormant item and no home security login happens.
 4. **Credential rotation.** Default: migrate credentials as they are, with no re-entry. Rotation is optional, at my own pace, and never a migration prerequisite.
 5. **Deco Wi-Fi settings writes.** Default: read-only unless the firmware's write path is proven against the real device.
 6. **Notifications.** Default: macOS notifications for new devices, integration failures (including a locked integration) and a router host key mismatch only.

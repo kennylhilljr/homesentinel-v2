@@ -9,7 +9,7 @@
 | **Spec** | [Technical spec v1](../../spec/SPEC-v1.md) |
 | **Parent requirements elaborated** | FR-36, FR-37; NFR-4 |
 
-**Scope change 1 (2026-10-18).** The Booster page, the smart home controls and the Alarm.com section are removed. The Sync page is the view for name sync (parent FR-22).
+**Scope change 1 (2026-10-18).** The Booster page, the smart home controls and the home security section are removed. The Sync page is the view for name sync (parent FR-22).
 
 **Scope change 2 (2026-12-24).** The Smart Home page is removed with Alexa, so the UI has nine pages. HiBoost, when enabled, is a section of the Cellular and Speed page and has no page of its own.
 
@@ -31,7 +31,8 @@ This PRD owns the page list, navigation, layout, live update behavior, confirmat
 
 - **Orphaned pages.** Some pages and components are reached only by tests: device naming, event log, Deco nodes, the Wi-Fi config editor, the QoS view, device search and the device alert component.
 - **No router.** One URL for everything; the current page is held in state and hidden pages stay mounted. No deep links, no back button.
-- **Controls that do nothing:** "optimize network" and Wi-Fi config writes.
+- **Controls that do nothing:** "optimize network".
+- **Unproven control:** the Wi-Fi name and password write has not been proven on the real device and is not checked by reading it back.
 - **No frontend test runner.**
 - Some components call `fetch('/api/...')` directly instead of the shared API client.
 - Mobile behavior, accessibility and first-load time have not been measured.
@@ -70,7 +71,7 @@ Every v1 page and feature that v2 considers maps to a v2 page or is listed as dr
 | HiBoost: MGC attenuation and RF switch controls | yes | dropped (read-only integration) | |
 | Settings: credentials and test for Deco, the router, HiBoost | yes | Integrations and Settings (status and test; HiBoost is listed as dormant while it is off; values never shown) | Platform |
 | Settings: theme | yes | Integrations and Settings; also in the header menu | this PRD |
-| Alarm.com page | no (orphaned) | dropped (scope change 1); Integrations lists its credential as dormant | |
+| Home security page | no (orphaned) | dropped (scope change 1); Integrations lists its credential as dormant | |
 | Device naming page | no | Devices ("unnamed" filter with suggestions) | Presence |
 | Event log page and component | no | Alerts and Events | Events |
 | Deco nodes page and node card | no | Topology (node list) | Mesh |
@@ -85,7 +86,7 @@ v1 pages for features removed in scope change 2 have no v2 page.
 
 ### 2.4 Deliberately dropped
 
-Optimize network, the QoS view, the server-rendered topology SVG, and the restart and stop buttons for HomeSentinel's own services, as listed above; the HiBoost overlay and booster controls; the Alarm.com page and smart home control (scope change 1); and the v1 pages of the features removed in scope change 2. Mounting every page and hiding it with `display:none` is also dropped in favor of URL routing.
+Optimize network, the QoS view, the server-rendered topology SVG, and the restart and stop buttons for HomeSentinel's own services, as listed above; the HiBoost overlay and booster controls; the home security page and smart home control (scope change 1); and the v1 pages of the features removed in scope change 2. Mounting every page and hiding it with `display:none` is also dropped in favor of URL routing.
 
 ## 3. Requirements
 
@@ -233,7 +234,7 @@ The browser keeps only: theme, sort and filter choices per page, the last applie
 - Languages other than English.
 - Multi-user views or roles.
 - Editing vendor settings that the router or mesh apps handle better (parent non-goal).
-- Booster controls, smart home controls and an Alarm.com page.
+- Booster controls, smart home controls and a home security page.
 
 ## 9. Open questions
 
