@@ -13,6 +13,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from threading import Lock
 from types import MappingProxyType
+from typing import Literal
 from urllib.parse import quote, unquote
 
 type NameRule = Callable[[str], bool]
@@ -104,9 +105,14 @@ _NO_VALUE = re.compile(r"""(?:None|null|[Tt]rue|[Ff]alse)(?=[\s,;&)}\]"']|\Z)"""
 _RUN = re.compile(r"""[^\s&"]*+""")
 # The start of a word that is or has an open Python string, as in `url='http:`.
 _OPENS_STRING = re.compile(r"(?:[^?'/]*[=(\[{,:])?b?'")
+_CLOSING_QUOTE = re.compile(r"""\\*+["']""")
+_QUOTE_STARTS = ('"', "'", "\\", "b")
+_NOTHING = ("", "None", "null", "true", "True", "false", "False")
 _MAX_WORD = 512
 _MAX_AFTER_QUOTE = 200
-_UNQUOTED = re.compile(r"""[^\s&"']*+""")
+# An apostrophe that is escaped, or that a letter or digit follows, does not close a string.
+_UNQUOTED = re.compile(r"""(?:[^\s&"'\\]++|\\[^\s&"]?+|'(?=\w))*+""")
+_ESCAPED = re.compile(r"\\.")
 _LINE = re.compile(r"[^\r\n]*+")
 _BRACKET_TOKEN = re.compile(
     r""""(?:[^"\\]++|\\.)*+"?|'(?:[^'\\]++|\\.)*+'?|[\[{(]|[\])}]|[^"'\[\](){}]++""", re.DOTALL
@@ -455,6 +461,9 @@ def _starts_exception(text: str, match: re.Match[str]) -> bool:
     )
 
 
+type Extent = Literal["unit", "query", "open"]
+"""A unit ends where it ends. A query value can run into a quoted one, an open value into any."""
+
 type Judge = Callable[[str, re.Match[str], NameRule], bool]
 _ASSIGNMENTS: tuple[tuple[re.Pattern[str], Judge], ...] = (
     (_PARAMETER, _is_secret_parameter),
@@ -473,10 +482,10 @@ def _value_span(
     name would go and leave a secret that nothing recognizes.
     """
     position = match.end()
-    start, end, complete = _first_value(text, match, marked)
-    if not complete and text[end : end + 1] == '"':  # the backslash of \\" is not in the value
+    start, end, extent = _first_value(text, match, marked)
+    if extent != "unit" and text[end : end + 1] == '"':  # the backslash of \\" is not in the value
         end = position + len(text[position:end].rstrip("\\"))
-    if complete or start == end:
+    if extent == "unit" or start == end:
         return start, end
     scanned = [position] * len(_ASSIGNMENTS)
     while True:
@@ -486,14 +495,21 @@ def _value_span(
                 scanned[index] = inner.end()
                 if not is_secret(text, inner, secret):
                     continue
+                quoted = text[inner.end() : inner.end() + 1] in _QUOTE_STARTS
                 # An unquoted value inside this one cannot end later, unless it starts at the end.
-                if (
-                    inner.end() < end
-                    and text[inner.end()] not in "\"'\\b[{("
-                    and not _WHOLE_LINE_NAME.search(_decoded(inner["name"]))
+                # Inside a query value nothing but a quoted value can.
+                if not quoted and (
+                    extent == "query"
+                    or (
+                        inner.end() < end
+                        and text[inner.end()] not in "[{("
+                        and not _WHOLE_LINE_NAME.search(_decoded(inner["name"]))
+                    )
                 ):
                     continue
-                _, after = _one_value(text, inner.end(), inner["name"], marked)
+                value, after = _one_value(text, inner.end(), inner["name"], marked)
+                if value > inner.end():
+                    after = max(after, _end_of_rest(text, after))
                 if inner.end() < end:
                     scanned[index] = max(scanned[index], after)
                 end = max(end, after)
@@ -505,41 +521,63 @@ def _value_span(
             return start, end
 
 
-def _first_value(text: str, match: re.Match[str], marked: re.Pattern[str]) -> tuple[int, int, bool]:
-    """Return the span of a value, and whether it is a unit that cannot run into the next one.
+def _first_value(
+    text: str, match: re.Match[str], marked: re.Pattern[str]
+) -> tuple[int, int, Extent]:
+    """Return the span of a value, and what it can run into.
 
     An apostrophe is a valid character of a query value, so it ends a value only inside a string
     in single quotes, or as the last character before a space.
     """
     position = match.end()
-    start, end = _one_value(text, position, match["name"], marked)
-    whole_line = bool(_WHOLE_LINE_NAME.search(_decoded(match["name"])))
-    bracket = text[position : position + 1] in tuple("[{(") and not marked.match(text, position)
-    complete = start > position or whole_line or bracket
     word = _word_before(text, position)
-    if word.count("'") % 2 and _OPENS_STRING.match(word):
-        return start, end, complete
+    in_string = bool(_ESCAPED.sub("", word).count("'") % 2 and _OPENS_STRING.match(word))
     is_url = "=" in (match["separator"] or "") and ("?" in word or "&" in word)
-    if start == end and not is_url:
-        return start, end, complete
+    first = text[position : position + 1]
+    if is_url and first not in _QUOTE_STARTS:
+        # Before anything that looks for a closing bracket, which could be far behind the "&".
+        query = (_UNQUOTED if in_string else _RUN).match(text, position)
+        if query and text[query.end() : query.end() + 1] == "&":
+            if query[0] in _NOTHING:
+                return position, position, "unit"
+            return position, query.end(), "query"
+    start, end = _one_value(text, position, match["name"], marked)
+    if is_url and start > position:
+        rest = _end_of_rest(text, end)
+        return (position, rest, "query") if rest else (start, end, "unit")
+    whole_line = bool(_WHOLE_LINE_NAME.search(_decoded(match["name"])))
+    bracket = first in tuple("[{(") and not marked.match(text, position)
+    extent: Extent = "unit" if start > position or whole_line or bracket else "open"
+    if in_string and is_url:
+        whole = _UNQUOTED.match(text, position)
+        if whole and whole[0] not in _NOTHING and whole.end() > end:
+            return position, whole.end(), "open"
+    if in_string or (start == end and not is_url):
+        return start, end, extent
     # Repeated quotes would make a long run cost its length each time.
-    limit = len(text) if is_url or start == position else end + _MAX_AFTER_QUOTE
+    limit = len(text) if start == position else end + _MAX_AFTER_QUOTE
     run = _RUN.match(text, position, limit)
-    if run is None or not run[0] or run[0] in ("None", "null", "true", "True", "false", "False"):
-        return start, end, complete
+    if run is None or run[0] in _NOTHING:
+        return start, end, extent
     joined = text[run.end() : run.end() + 1] == "&"
-    if is_url and joined:
-        return position, run.end(), True
-    if start > position and (end >= run.end() or not (is_url or joined)):
-        return start, end, True
+    if start > position and (end >= run.end() or not joined):
+        return start, end, "unit"
     last = run.end()
     if not joined:
         shown = run[0].rstrip("])},;:.")
         if shown.endswith("'"):
             last = position + len(shown) - 1
     if last <= end:
-        return position, end, complete
-    return position, last, False
+        return position, end, extent
+    return position, last, "open"
+
+
+def _end_of_rest(text: str, end: int) -> int:
+    """Return the end of what follows a closing quote without a space, or 0 if it is punctuation."""
+    rest = _RUN.match(text, end)
+    if closing := _CLOSING_QUOTE.match(text, end):
+        rest = _RUN.match(text, closing.end())
+    return rest.end() if rest and rest[0].strip("'\\])},;:.") else 0
 
 
 def _word_before(text: str, position: int) -> str:

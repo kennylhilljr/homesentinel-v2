@@ -135,6 +135,38 @@ SHAPES = {
         for start in ("https://router.test/?password%20hint=", "/x?a=it's&pin=", "password=")
         for end in ("&x=1", "")
     },
+    **{
+        f"escaped apostrophe, {rest}{end} in {start}": f"{start}abc\\'{rest}{end}"
+        for start in (
+            "url='https://router.test/?password=",
+            "'/?a=1&token=",
+            "'token=",
+            "'token: ",
+            "b'/?password%20hint=",
+        )
+        for rest in ("HSCANARY123", "HSCANARY1\\'HSCANARY2", ",HSCANARY123")
+        for end in ("&x=1'", "'", "")
+    },
+    "repr with both quotes": repr({"u": "https://router.test/?password=abc'HSCANARY1\"&x=1"}),
+    "repr of a repr": repr(repr({"u": "/?password=abc'HSCANARY1\"&x=1", "b": 'c"'})),
+    "repr of an object": repr(SimpleNamespace(url="/?token=abc'HSCANARY1&x=1", text="\"'")),
+    "exception with both quotes": repr(ValueError('GET "/" /?token=abc\'HSCANARY1&x=1')),
+    **{
+        f"{key}{quote_mark} with an ampersand after {start} before {end!r}": (
+            f"{start}{key}{quote_mark}first&HSCANARY1 &HSCANARY2{quote_mark}{end}"
+        )
+        for start in ("/?token=abc;", "/?token=abc,", "/?a=1&token=abc;", "/?", "token=abc;", "")
+        for key in ("password=", "password%20hint=")
+        for quote_mark in ('"', "'", '\\"', "\\'")
+        for end in ("", "&x=1")
+    },
+    **{
+        f"{value} in a quoted url": repr({"u": f"/?a=1&token={value}", "x": 1})
+        for value in ("(abc)HSCANARY1", "[abc]|HSCANARY1", "None]HSCANARY1", "null;HSCANARY1")
+    },
+    "ampersand in an open quote": "/?token=abc;password='first&HSCANARY123",
+    "text after a quoted value": "/?token=abc;password='a&b'HSCANARY123&x=1",
+    "text after a quoted query value": "/?password='a&b',HSCANARY123&x=1",
     "query value in apostrophes": "/?password='abc'HSCANARY123&x=1",
     "query value in brackets": "/?password=(abc)HSCANARY123&x=1",
     "nested query value with an apostrophe": "next=%2Fx%3Ftoken%3Dabc'HSCANARY123",
@@ -409,6 +441,12 @@ def test_the_parameter_after_a_query_value_is_kept(mark: str) -> None:
 
 def test_the_string_around_a_query_value_is_kept() -> None:
     redactor = Redactor()
+    assert redactor.text(r"url='/?token=a\'b&x=1'") == "url='/?token=[REDACTED]&x=1'"
+    assert redactor.text("/?token=a;pin='b&c'&x=1") == "/?token=[REDACTED]&x=1"
+    assert redactor.text("/?pin='b&c'&x=1") == "/?pin='[REDACTED]'&x=1"
+    assert redactor.text("/?pin=(&x=1&token=[a&y=2") == (
+        "/?pin=[REDACTED]&x=1&token=[REDACTED]&y=2"
+    )
     assert redactor.text("['/?token=x','b']") == "['/?token=[REDACTED]','b']"
     assert redactor.text("for url 'http://h/?a=1&token=x'") == (
         "for url 'http://h/?a=1&token=[REDACTED]'"
@@ -485,6 +523,18 @@ LONG = [
     "a;pin='a'",
     'a;pin="a',
     "a;cookie=",
+    "&pin=(",
+    "?pin=(",
+    "&pin=[a;pin=(",
+    "&pin=a;pin=(",
+    "&pin=a;pin='",
+    "&pin='",
+    "&pin='a'b",
+    "&pin=\\'",
+    "&pin=a\\'",
+    '&pin="',
+    "&pin=b",
+    "&cookie=(",
     "token+",
     "a,",
     "?a",
@@ -504,6 +554,12 @@ def test_long_input_takes_linear_time(redactor: Redactor, unit: str) -> None:
     start = time.process_time()
     redactor.text(text)
     redactor.text("token" + text)
+    assert time.process_time() - start < 10
+
+
+def test_open_brackets_in_many_parameters_take_linear_time() -> None:
+    start = time.process_time()
+    Redactor().text("/?pin=(" + "&pin=(" * 50_000)
     assert time.process_time() - start < 10
 
 
