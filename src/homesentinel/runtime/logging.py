@@ -61,6 +61,12 @@ ERROR_SUMMARIES: Mapping[str, str] = MappingProxyType(
         "not_verified": "the capability is not proven on this firmware",
         "budget_exceeded": "the call budget is used up",
         "rate_limited": "the vendor asked for fewer calls",
+        "auth_rejected": "the credentials were rejected",
+        "session_expired": "the session is no longer valid",
+        "timeout": "the call took too long",
+        "connection_failed": "the connection failed",
+        "secret_store_failed": "the Keychain could not be read",
+        "internal_error": "the adapter has an unexpected error",
     }
 )
 _ERROR_CODE = re.compile("[a-z][a-z0-9_]{0,63}")

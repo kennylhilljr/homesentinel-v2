@@ -370,8 +370,11 @@ class TransientError(AdapterError): ...     # timeouts, 5xx, connection reset; r
 class RateLimited(AdapterError): ...        # vendor said slow down; retryable with server hint
 class ProtocolError(AdapterError): ...      # response shape changed; not retryable
 class Unsupported(AdapterError): ...        # capability missing
-class BudgetExceeded(AdapterError): ...     # raised by the runner, never by an adapter
-class CircuitOpen(AdapterError): ...        # raised by the runner
+class SecretMissing(AdapterError): ...      # a needed secret is absent; not a vendor failure
+class CallRefused(AdapterError): ...        # raised by the runner, never by an adapter; never a failure
+class BudgetExceeded(CallRefused): ...
+class CircuitOpen(CallRefused): ...
+class BackoffActive(CallRefused): ...       # before next_attempt_at
 
 class Adapter(Protocol):
     name: ClassVar[str]
@@ -390,18 +393,18 @@ Every adapter operation is invoked through `AdapterRunner.call(integration, op, 
 
 | Budget | Window | Enforcement |
 |---|---|---|
-| Login budget `<integration>.login_budget_per_hour` | sliding 3600 s | Before every login the runner writes a row to `adapter_login_attempts` through the writer (write-ahead), then counts rows in the last hour. If the count would exceed the budget, the runner raises `BudgetExceeded` and does not call the vendor. Because the ledger is persisted, restarts and crash loops cannot exceed the budget. |
+| Login budget `<integration>.login_budget_per_hour` | sliding 3600 s | Before every login the runner, in one transaction of the writer, counts the rows of the last hour in `adapter_login_attempts` and adds one (write-ahead). If the count would exceed the budget, it adds no row, raises `BudgetExceeded` and does not call the vendor; a row for a refused login would use up the next hour without any login. Because the ledger is persisted, restarts and crash loops cannot exceed the budget. |
 | Request budget `<integration>.request_budget_per_hour` | sliding 3600 s, in memory | Counted per outbound request (HTTP request or SSH exec). Exceeding it raises `BudgetExceeded`; the job records `skipped_backoff`. |
 
 Defaults are in section 9. A budget of 0 disables that kind of call (for example `arp.login_budget_per_hour = 0`, because the ARP adapter never logs in).
 
 ### 4.3 Backoff
 
-After a retryable failure, the runner sets `next_attempt_at = now + delay` with full jitter:
+After a failure that counts (retryable or not), the runner sets `next_attempt_at = now + delay` with jitter, and never less than the minimum backoff (platform NFR-5.61):
 
-`delay = uniform(0, min(<integration>.backoff_max_s, <integration>.backoff_base_s * 2 ** (consecutive_failures - 1)))`
+`delay = max(min(<integration>.backoff_base_s, <integration>.backoff_max_s), uniform(0, min(<integration>.backoff_max_s, <integration>.backoff_base_s * 2 ** (consecutive_failures - 1))))`
 
-Defaults: base 5 s, max 900 s. `RateLimited` with a server hint uses `max(hint, delay)`. Calls before `next_attempt_at` are refused locally (`CircuitOpen` is not raised; the job records `skipped_backoff`). There is no retry loop inside a single call except a single retry after `SessionExpired`.
+Defaults: base 5 s, max 900 s. `RateLimited` with a server hint uses `max(hint, delay)`. Calls before `next_attempt_at` are refused locally (`BackoffActive`, not `CircuitOpen`; the job records `skipped_backoff`, as for every `CallRefused`). "Retry now" and the connection test may end a backoff early, but not before the minimum backoff after the last failure or the server hint, and they never pass the breaker or a budget. There is no retry loop inside a single call except a single retry after `SessionExpired`.
 
 ### 4.4 Circuit breaker
 
