@@ -7,26 +7,29 @@ and request budgets, the backoff and the breaker count this session as well, and
 be stopped meanwhile. Nothing is written to `fixtures/` before all of it is sanitized and scanned.
 
 The scenario `probe` runs the probe of the adapter. The module of an adapter adds its own in
-`RECORDINGS`, a mapping from the name of a scenario to an async function that gets the adapter.
+`RECORDINGS`, a mapping from the name of a scenario to a `Recording`. One that changes a device is
+of the kind `write`, and is refused in shadow mode.
 """
 
 import argparse
 import asyncio
+import logging
 import os
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from importlib import import_module
 from pathlib import Path
 from typing import Any
 
 import httpx
-from scan_secrets import scan_text
+from scan_secrets import scan_recording
 
 from homesentinel.adapters.base import AdapterError
 from homesentinel.adapters.fixtures import (
     FixtureError,
     FixtureRecorder,
+    Recording,
     RecordingTransport,
     Sanitizer,
     recording_ssh,
@@ -38,6 +41,7 @@ from homesentinel.db.repos.integrations import SqlIntegrationStorage
 from homesentinel.db.repos.settings import read_overrides
 from homesentinel.db.writer import Writer
 from homesentinel.runtime.lockfile import AlreadyRunningError, InstanceLock, lock_path
+from homesentinel.runtime.logging import JsonFormatter, RedactionFilter
 from homesentinel.secrets.keychain import KeychainSecretStore
 from homesentinel.secrets.names import KEYCHAIN_SERVICE
 from homesentinel.secrets.redact import Redactor
@@ -62,12 +66,16 @@ def refusal(environ: Mapping[str, str], platform: str) -> str | None:
     return None
 
 
-def _scenario(entry: AdapterEntry, name: str) -> Callable[[Any], Awaitable[object]]:
+def _scenario(entry: AdapterEntry, name: str) -> Recording:
     module = import_module(f"{entry.module}.adapter")
-    known = {"probe": lambda adapter: adapter.probe(), **getattr(module, "RECORDINGS", {})}
+    known: dict[str, Any] = {"probe": Recording(lambda adapter: adapter.probe(), "read")}
+    known |= getattr(module, "RECORDINGS", {})
     if name not in known:
         raise RecordingError(f"{entry.name} has only these scenarios: {', '.join(sorted(known))}")
-    return known[name]
+    recording = known[name]
+    if not isinstance(recording, Recording) or recording.kind not in ("read", "write"):
+        raise RecordingError(f"the scenario {name} does not say whether it reads or writes")
+    return recording
 
 
 async def record(
@@ -75,7 +83,8 @@ async def record(
     scenario: str,
     *,
     environ: Mapping[str, str],
-    secrets: Callable[[Redactor], SecretStore],
+    redactor: Redactor,
+    secrets: SecretStore,
     firmware: str | None = None,
     root: Path = FIXTURES,
     entries: Sequence[AdapterEntry] = ADAPTERS,
@@ -85,7 +94,7 @@ async def record(
     entry = next((entry for entry in entries if entry.name == integration), None)
     if entry is None:
         raise RecordingError("the registry has no such integration")
-    run = _scenario(entry, scenario)
+    recording = _scenario(entry, scenario)
     home = hs_home(environ)
     database = home / "data" / "homesentinel.db"
     if not database.is_file():
@@ -101,10 +110,12 @@ async def record(
         settings = load_settings(environ=environ, database=overrides, for_serve=True).settings
         if settings.runtime.adapters != "real":
             raise RecordingError("runtime.adapters must be real")
-        if entry.only_when_enabled and settings.runtime.mode != "primary":
-            raise RecordingError(f"{integration} may not be contacted in shadow mode")
+        if settings.runtime.mode != "primary":  # spec 4.6 and 4.11
+            if recording.kind == "write":
+                raise RecordingError("shadow mode allows no scenario that writes")
+            if entry.primary_only:
+                raise RecordingError(f"{integration} may not be contacted in shadow mode")
         assert settings.site.subnet and settings.router.host  # noqa: S101  (for_serve)
-        redactor = Redactor()
         recorder = FixtureRecorder(
             root=root,
             integration=entry.fixtures or integration,
@@ -117,7 +128,7 @@ async def record(
                 fixture_subnet=FIXTURE_SUBNET,
             ),
             redactor=redactor,
-            scan=scan_text,
+            scan=scan_recording,
             adapter_version=__version__,
             firmware=firmware,
         )
@@ -130,7 +141,7 @@ async def record(
                 settings=lambda: settings,
                 storage=SqlIntegrationStorage(writer, reads),
                 redactor=redactor,
-                secrets=secrets(redactor),
+                secrets=secrets,
                 entries=entries,
                 transport=lambda _: RecordingTransport(network(), recorder),
                 wrap_ssh=lambda run: recording_ssh(run, recorder),
@@ -140,7 +151,11 @@ async def record(
                 if adapter is None:
                     raise RecordingError("the adapter is disabled or could not be built")
                 await registry.runner.call(
-                    integration, "record", lambda: run(adapter), "read", manual=True
+                    integration,
+                    "record",
+                    lambda: recording.run(adapter),
+                    recording.kind,
+                    manual=True,
                 )
             finally:
                 await registry.close()
@@ -161,15 +176,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if reason := refusal(os.environ, sys.platform):
         print(f"record_fixtures: {reason}", file=sys.stderr)
         return 2
+    redactor = Redactor()
+    # Without a handler, Python would print the records and their tracebacks as they are.
+    handler = logging.StreamHandler()
+    handler.addFilter(RedactionFilter(redactor))
+    handler.setFormatter(JsonFormatter())
+    logging.getLogger("homesentinel").addHandler(handler)
     try:
         files = asyncio.run(
             record(
                 arguments.integration,
                 arguments.scenario,
                 environ=os.environ,
-                secrets=lambda redactor: KeychainSecretStore(
-                    KEYCHAIN_SERVICE, on_read=redactor.register
-                ),
+                redactor=redactor,
+                secrets=KeychainSecretStore(KEYCHAIN_SERVICE, on_read=redactor.register),
                 firmware=arguments.firmware,
             )
         )

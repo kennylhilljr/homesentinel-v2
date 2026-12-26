@@ -63,6 +63,7 @@ def client(network: Network, current: Callable[[], Settings], **more: Any) -> ht
         "http://10.77.0.1@example.com/",
         f"https://{VENDOR}/iot-service",  # while HiBoost is off
         "http://[2001:db8::1]/",
+        "http://kitchen-speaker.local/",
     ],
 )
 async def test_at_plat_29_an_unlisted_host_is_refused_and_logged(
@@ -75,7 +76,10 @@ async def test_at_plat_29_an_unlisted_host_is_refused_and_logged(
     assert network.hosts == []
     [record] = [r for r in caplog.records if r.name == "homesentinel.adapters.registry"]
     assert record.levelno == logging.ERROR
-    assert record.getMessage() == f"outbound_refused host={urlsplit(url).hostname}"
+    assert record.getMessage() == "outbound_refused"
+    assert record.code == "host_not_allowed"  # type: ignore[attr-defined]
+    # The host can be a name on the home network, so nothing shows it.
+    assert str(urlsplit(url).hostname) not in f"{caplog.text}{vars(record)}{caught.value}"
     assert record.integration == "router"  # type: ignore[attr-defined]
 
 

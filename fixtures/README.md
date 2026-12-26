@@ -29,7 +29,7 @@ A body is one of `json`, `form` (names and values) or `text`, and is absent when
 
 Two more keys of `meta` are optional:
 
-- `macs`: the pseudonyms of the MAC addresses in this file. A pseudonym keeps the vendor part of the real address, so the secret scanner cannot tell the two apart. The recorder lists the ones it made, and the scanner reports every other address.
+- `macs`: the pseudonyms of the MAC addresses in this file. A pseudonym keeps the vendor part of the real address, so the secret scanner cannot tell the two apart. The recorder lists the ones it made, and the scanner reports every other address. The list counts only in a complete recorded exchange at the place described above, not in any other JSON file and not in a synthesized one.
 - `synthesized`: `true` when the file was written by hand or derived, and not recorded. Such a file proves nothing about a real device. Use invented addresses in it, such as `02:00:00:00:00:01`.
 
 Golden sets of the detectors (`insights/`) and the inputs of the migration tests (`v1/`) have their own formats.
@@ -54,7 +54,7 @@ Only on the owner's Mac, with the service stopped, and never in CI:
 uv run python tools/record_fixtures.py <integration> --scenario <name>
 ```
 
-It logs in to the real device within the login budget of the service. The files are written only after all of them are sanitized and scanned. Read every file before you commit it: the sanitizer knows names and shapes, not meaning, so a new kind of output can need a new rule in `src/homesentinel/adapters/fixtures.py`.
+A scenario that changes a device is refused in shadow mode. The command logs in to the real device within the login budget of the service. The files are written only after all of them are sanitized and scanned. Read every file before you commit it: the sanitizer knows names and shapes, not meaning, so a new kind of output can need a new rule in `src/homesentinel/adapters/fixtures.py`.
 
 Check the folder at any time:
 

@@ -1,5 +1,6 @@
 """The adapter registry (spec 3.2 step 10 and 4.6)."""
 
+import importlib.util
 import sys
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import closing
@@ -25,11 +26,45 @@ from homesentinel.runtime.lifecycle import Lifecycle, Options, ServiceState
 from homesentinel.runtime.notify import RecordingNotifier
 from homesentinel.secrets.memory import MemorySecretStore
 from homesentinel.secrets.redact import Redactor
+from tests.contract.contract_suite import AdapterContract
 
 ROOT = Path(__file__).parents[2]
-FIXTURE = '{"meta": {"operation": "x"}, "request": {}, "response": {}}'
+META = '{"meta": {"operation": "x"}, '
+SSH = META + (
+    '"request": {"command": "x", "params": {}},'
+    ' "response": {"exit_status": 0, "stdout": "", "stderr": ""}}'
+)
+HTTP = META + (
+    '"request": {"method": "GET", "path": "/", "headers": {}},'
+    ' "response": {"status": 200, "headers": {}, "json": {}}}'
+)
+CONTRACT = """
+import pytest
+from tests.contract.contract_suite import AdapterContract
+
+class TestPlanted(AdapterContract):
+    @pytest.fixture
+    def case(self): ...
+"""
 
 # The suite over the registry.
+
+
+def has_contract_tests(path: Path) -> bool:
+    """Tell whether pytest would collect the shared cases from this module, with a case."""
+    spec = importlib.util.spec_from_file_location(f"registry_check_{path.stem}", path)
+    if not path.is_file() or spec is None or spec.loader is None:
+        return False
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return any(
+        isinstance(item, type)
+        and issubclass(item, AdapterContract)
+        and name.startswith("Test")
+        and "__init__" not in vars(item)
+        and (hasattr(item, "case") or hasattr(module, "case"))
+        for name, item in vars(module).items()
+    )
 
 
 def registry_problems(entries: Sequence[AdapterEntry], root: Path = ROOT) -> list[str]:
@@ -53,8 +88,7 @@ def registry_problems(entries: Sequence[AdapterEntry], root: Path = ROOT) -> lis
         except (OSError, FixtureError):
             problems.append(f"{entry.name}: no usable fixtures")
         # That module runs the shared cases against the adapter and its fake.
-        module = root / "tests/contract" / f"test_{entry.name}.py"
-        if not module.is_file() or "(AdapterContract)" not in module.read_text():
+        if not has_contract_tests(root / "tests/contract" / f"test_{entry.name}.py"):
             problems.append(f"{entry.name}: no contract tests")
     return problems
 
@@ -117,7 +151,7 @@ def test_at_plat_60_an_adapter_without_a_fake_or_fixtures_fails(
 ) -> None:
     contract = tmp_path / "tests/contract/test_deco.py"
     contract.parent.mkdir(parents=True)
-    contract.write_text("class TestDeco(AdapterContract): ...")
+    contract.write_text(CONTRACT)
     scenario = tmp_path / "fixtures/deco/basic"
 
     without_fake = plant("deco", "adapter")
@@ -128,10 +162,30 @@ def test_at_plat_60_an_adapter_without_a_fake_or_fixtures_fails(
     entry = plant("deco", "adapter", "fake")
     scenario.mkdir(parents=True)
     assert registry_problems([entry], tmp_path) == ["deco: no usable fixtures"]
-    (scenario / "001-x.json").write_text("{}")
-    assert registry_problems([entry], tmp_path) == ["deco: no usable fixtures"]
-    (scenario / "001-x.json").write_text(FIXTURE)
-    assert registry_problems([entry], tmp_path) == []
+    unusable = [
+        "{}",
+        META + '"request": {}, "response": {}}',
+        SSH.replace('"exit_status": 0, ', ""),
+        SSH.replace('"meta": {"operation": "x"}', '"meta": {}'),
+        HTTP.replace("200", '"200"'),
+        HTTP.replace('"path": "/", ', ""),
+    ]
+    for text in unusable:
+        (scenario / "001-x.json").write_text(text)
+        assert registry_problems([entry], tmp_path) == ["deco: no usable fixtures"], text
+    for text in (SSH, HTTP):
+        (scenario / "001-x.json").write_text(text)
+        assert registry_problems([entry], tmp_path) == []
+
+    without_cases = [
+        "# class TestDeco(AdapterContract)",
+        CONTRACT.replace("class TestPlanted", "class Planted"),
+        CONTRACT.replace("def case", "def other"),
+        "from tests.contract.contract_suite import AdapterContract",
+    ]
+    for text in without_cases:
+        contract.write_text(text)
+        assert registry_problems([entry], tmp_path) == ["deco: no contract tests"], text
     contract.unlink()
     assert registry_problems([entry], tmp_path) == ["deco: no contract tests"]
 

@@ -54,6 +54,9 @@ PLANTED = {
     "overlay address": ("private-address", "100" + ".101.102.103"),
     "local ipv6": ("private-address", "inet6 fe" + "80::1322:33ff:fe44:5566%en0"),
     "unique local ipv6": ("private-address", "addr:fd" + "12:3456::1"),
+    "site prefix": ("private-address", "fd" + "12:3456:789a:42::/64"),
+    "short site prefix": ("private-address", "fd" + "12:3456:789a::/48"),
+    "generic prefix with another length": ("private-address", "fd" + "00::/48"),
     "mac": ("mac-address", REAL_MAC),
     "mac with dashes": ("mac-address", REAL_MAC.upper().replace(":", "-")),
     "mac in a url": ("mac-address", REAL_MAC.replace(":", "%3A")),
@@ -75,6 +78,7 @@ def test_a_planted_value_is_found(scanner: ModuleType, name: str) -> None:
     "text",
     [
         "192.0.2.1 198.51.100.7 203.0.113.9 127.0.0.1 0.0.0.0 255.255.255.0 8.8.8.8",
+        "fc00::/7 fd00::/8 fe80::/10 fe80::/64",
         "10.77.0.1 and 10.77.0.0/24",
         "the ranges 10" + ".0.0.0/8, 172" + ".16.0.0/12, 192" + ".168.0.0/16",
         "version 1.10.0.0.1 or 10.0.0.999",
@@ -92,13 +96,73 @@ def test_allowed_text_is_not_found(scanner: ModuleType, text: str) -> None:
     assert scanner.scan_text("a.txt", text) == []
 
 
-def test_a_fixture_may_hold_the_macs_that_it_lists(scanner: ModuleType) -> None:
-    other = REAL_MAC[:-2] + "40"
-    text = json.dumps({"meta": {"macs": [REAL_MAC]}, "x": REAL_MAC.upper()}, indent=1)
-    assert scanner.scan_text("001-x.json", text) == []
-    assert scanner.scan_text("001-x.txt", text) != []
-    both = json.dumps({"meta": {"macs": [REAL_MAC]}, "x": REAL_MAC, "y": other}, indent=1)
-    assert [found.line for found in scanner.scan_text("001-x.json", both)] == [8]
+def exchange(stdout: str, **meta: object) -> dict[str, dict[str, object]]:
+    names = ("integration", "operation", "recorded_at", "adapter_version")
+    return {
+        "meta": dict.fromkeys(names, "x") | {"macs": [REAL_MAC]} | meta,
+        "request": {"command": "x", "params": {}},
+        "response": {"exit_status": 0, "stdout": stdout, "stderr": ""},
+    }
+
+
+def test_a_fixture_may_hold_the_macs_that_it_lists(scanner: ModuleType, tmp_path: Path) -> None:
+    path = tmp_path / "fixtures/router/basic/001-x.json"
+    path.parent.mkdir(parents=True)
+
+    def findings(data: object, place: Path = path) -> int:
+        place.parent.mkdir(parents=True, exist_ok=True)
+        place.write_text(json.dumps(data, indent=1))
+        return len(scanner.scan_path(place)[1])
+
+    good = exchange(f"at {REAL_MAC.upper()} mac={REAL_MAC.replace(':', '')}")
+    assert findings(good) == 0
+    assert findings(exchange(REAL_MAC[:-2] + "40")) == 1  # one that is not on the list
+
+    # The list counts nowhere else, and in no file with a flaw.
+    for place in ("001-x.json", "other/router/basic/001-x.json", "fixtures/router/001-x.json"):
+        assert findings(good, tmp_path / place) > 0
+    assert findings({"meta": {"macs": [REAL_MAC]}, "device": REAL_MAC}) > 0
+    assert findings(exchange("", synthesized=True)) > 0
+    assert findings(exchange("", macs=REAL_MAC)) > 0
+    assert findings(exchange("", macs=[REAL_MAC, 1])) > 0
+    assert findings(exchange("", macs=[REAL_MAC.upper()])) > 0
+    assert findings(exchange("", operation=None)) > 0
+    assert findings(good | {"request": {}}) > 0
+    assert findings(good | {"more": 1}) > 0
+    (tmp_path / ".git").mkdir()
+    assert findings(good) == 0
+    assert findings(good, tmp_path / "web/fixtures/router/basic/001-x.json") > 0
+
+
+@pytest.mark.parametrize("name", PLANTED)
+@pytest.mark.parametrize("escape", ["\\n", "\\\\n", "\\t", "\\u000a", "\\x0a", "\\/"])
+def test_an_escape_before_a_value_does_not_hide_it(
+    scanner: ModuleType, name: str, escape: str
+) -> None:
+    rule, value = PLANTED[name]
+    found = scanner.scan_text("a.json", f'{{"a": 1,\n"x": "first line{escape}{value}"}}')
+    assert [str(finding) for finding in found] == [f"a.json:2: {rule}"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{{"bssid": "{0}"}}',
+        '{{"macAddr": "{0}"}}',
+        '{{"macs": [\n"020000000001",\n"{0}"\n]}}',
+        '{{"mac_table": {{\n"{0}": 1}}}}',
+        "BSSID: {0}",
+        "lladdr {0} STALE",
+        "dhcp.x.mac='020000000001 {0}'",
+    ],
+)
+def test_a_bare_mac_is_found_in_a_mac_field(scanner: ModuleType, text: str) -> None:
+    bare = REAL_MAC.replace(":", "")
+    for value in (bare, bare.upper()):
+        found = scanner.scan_text("a.json", text.format(value))
+        assert [finding.rule for finding in found] == ["mac-address"]
+    assert scanner.scan_text("a.json", text.format("020000000002")) == []
+    assert scanner.scan_text("a.json", f'{{"count": "{bare}", "hmac": "{bare}"}}') == []
 
 
 def run(*arguments: str, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -177,6 +241,18 @@ def test_at_plat_56_the_hook_refuses_a_commit(repository: Repository) -> None:
     assert TOKEN not in done.stdout + done.stderr
     assert repository.git("rev-list", "--count", "HEAD").stdout == "1\n"
 
+    export = repository.path / "device-export.json"
+    for data in ({"out": f"first line\n{TOKEN}"}, {"meta": {"macs": [REAL_MAC]}, "x": REAL_MAC}):
+        export.write_text(json.dumps(data))
+        repository.git("add", ".")
+        done = repository.git("commit", "-qm", "second")
+        assert done.returncode != 0
+        assert "device-export.json:1: " in done.stdout + done.stderr
+    export.unlink()
+
+    fixture = repository.path / "fixtures/router/basic/001-x.json"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text(json.dumps(exchange(f"at {REAL_MAC}")))
     repository.git("add", ".")
     assert repository.git("commit", "-qm", "second").returncode == 0
     bad.write_text(TOKEN)

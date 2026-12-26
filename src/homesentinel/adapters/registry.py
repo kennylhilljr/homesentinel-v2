@@ -40,6 +40,7 @@ class AdapterEntry:
     settings: str  # the dotted path of its section, for example "integrations.hiboost"
     required_secrets: tuple[str, ...] = ()  # by field
     only_when_enabled: bool = False  # otherwise a disabled one is built, for the connection test
+    primary_only: bool = False  # nothing may contact it in shadow mode, not even to record a read
     fixtures: str = ""  # the folder in `fixtures/`, when it is not the name
 
     def section(self, settings: Settings) -> Any:
@@ -47,7 +48,7 @@ class AdapterEntry:
 
 
 ADAPTERS: tuple[AdapterEntry, ...] = ()
-"""Every integration, in the order in which they are built.."""
+"""Every integration, in the order in which they are built."""
 
 
 @dataclass(frozen=True)
@@ -96,11 +97,9 @@ class AllowlistTransport(httpx.AsyncBaseTransport):
         self._integration = integration
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        host = _normal(request.url.host)
-        if host not in allowed_hosts(self._settings()):
+        if _normal(request.url.host) not in allowed_hosts(self._settings()):
             _log.error(
-                "outbound_refused host=%s",
-                host,
+                "outbound_refused",  # without the host, which can be a name on the home network
                 extra={"integration": self._integration, "code": "host_not_allowed"},
             )
             raise AdapterError("host_not_allowed")

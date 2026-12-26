@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import sys
 import time
 from base64 import b64decode, b64encode
@@ -10,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote
 
 import httpx
 import pytest
@@ -19,6 +20,7 @@ from homesentinel.adapters.fixtures import (
     Exchange,
     FixtureError,
     FixtureRecorder,
+    Recording,
     RecordingTransport,
     ReplayTransport,
     Sanitizer,
@@ -121,6 +123,46 @@ def test_denied_fields_go_in_text(redactor: Redactor) -> None:
     )
 
 
+QUOTED = [
+    r"wireless.@wifi-iface[0].{name}='first'\''remaining'",
+    r"wireless.@wifi-iface[0].{name}=''\''first'\'''\''remaining'\'''",
+    r"""wireless.x.{name}='first'"'"'remaining'""",
+    r"wireless.x.{name}='first'\''remaining",  # cut off
+    r"wireless.x.{name}='first' 'remaining'",
+    r"wireless.x.{name}='first'remaining",
+    r"wireless.x.{name}=first\'remaining",
+    r'"{name}": "first\"remaining"',
+    r'"{name}": "first\\\"remaining',
+    "wireless.x.{name}='first\nremaining'",
+    r"option {name} 'first'\''remaining'",
+    r'{name} "first remaining"',
+]
+
+
+@pytest.mark.parametrize("text", QUOTED)
+@pytest.mark.parametrize("name", ["key", "password", "ssid"])
+def test_no_part_of_a_quoted_value_is_left(recorder: FixtureRecorder, text: str, name: str) -> None:
+    output = text.format(name=name) + "\nwireless.x.mode='ap'"
+    recorder.add(ssh_exchange(output))
+    saved = recorder.save()[0].read_text()
+    assert "first" not in saved and "remaining" not in saved
+    if text.endswith(("'", '"')):  # otherwise all that follows can belong to it
+        assert "wireless.x.mode='ap'" in saved
+
+
+def test_quoting_does_not_hide_a_registered_value_or_a_name(redactor: Redactor) -> None:
+    redactor.register("deco/password", "it's hidden")
+    one = sanitizer(redactor)
+    one.text("dhcp.@host[0].name='Ken'\\''s'")
+    text = "x.a='it'\\''s hidden'\nx.b='for Ken'\\''s use'\nx.c='it'\\''s fine'"
+    assert one.text(text) == "x.a='REDACTED'\nx.b='REDACTED'\nx.c='it'\\''s fine'"
+
+
+def test_an_unquoted_secret_ends_at_the_next_name(redactor: Redactor) -> None:
+    text = "psk=my, own; pass'word up=1\nkey=a b"
+    assert sanitizer(redactor).text(text) == "psk=REDACTED up=1\nkey=REDACTED"
+
+
 def test_the_encrypted_part_of_a_deco_call_goes(redactor: Redactor) -> None:
     assert clean({"sign": "ab12", "data": "c2VjcmV0"}, redactor, "deco") == {
         "sign": "REDACTED",
@@ -168,6 +210,26 @@ def test_a_mac_without_separators_is_known_by_its_name(redactor: Redactor) -> No
         "mac": new.upper(),
         "count": "123456789012",
     }
+
+
+@pytest.mark.parametrize("name", ["bssid", "BSSID", "ap_bssid", "wlan-bssid-5g", "hwaddr"])
+@pytest.mark.parametrize("form", ["value", "list", "key", "json in text", "text"])
+def test_a_bare_bssid_that_appears_once_is_replaced(
+    recorder: FixtureRecorder, name: str, form: str
+) -> None:
+    bare = "".join(["3C", "5A", "B4", "10", "20", "3F"])
+    data: Any = {"value": {name: bare}, "list": {name: [bare]}, "key": {"clients": {bare: {}}}}
+    if form in data:
+        get = {"method": "GET", "path": "/", "headers": {}}
+        recorder.add(Exchange("x", get, {"status": 200, "headers": {}, "json": data[form]}))
+    else:
+        text = f"{name}: {bare}" if form == "text" else json.dumps({name: bare})
+        recorder.add(ssh_exchange(text))
+    saved = recorder.save()[0].read_text()
+    assert bare not in saved
+    new = pseudonym(":".join(["3c", "5a", "b4", "10", "20", "3f"])).replace(":", "").upper()
+    # In plain text the redactor takes "bssid" for a name with "sid", which is safe as well.
+    assert new in saved or (form == "text" and f"{name}: REDACTED" in saved)
 
 
 # Step 4: IP addresses.
@@ -269,7 +331,11 @@ def test_an_address_under_a_name_is_replaced_once(redactor: Redactor) -> None:
     )
 
 
-@pytest.mark.parametrize("part", ["a", "a:", "aa:", "aa-", "1.", "aaaa.", "x=", "name='", "::"])
+@pytest.mark.parametrize(
+    "part",
+    ["a", "a:", "aa:", "aa-", "1.", "aaaa.", "x=", "name='", "::", "key='a'\\''", "a b", "key=a ",
+     "mac 0"],
+)  # fmt: skip
 def test_long_input_takes_no_long_time(redactor: Redactor, part: str) -> None:
     started = time.monotonic()
     sanitizer(redactor).text(part * 20_000)
@@ -284,6 +350,11 @@ def test_names_in_prose_go_to_the_end_of_the_line(redactor: Redactor) -> None:
 # Recording and step 6.
 
 
+def ssh_exchange(stdout: str) -> Exchange:
+    response = {"exit_status": 0, "stdout": stdout, "stderr": ""}
+    return Exchange("x", {"command": "x", "params": {}}, response)
+
+
 @pytest.fixture
 def recorder(tmp_path: Path, redactor: Redactor, tools: dict[str, ModuleType]) -> FixtureRecorder:
     return FixtureRecorder(
@@ -292,7 +363,7 @@ def recorder(tmp_path: Path, redactor: Redactor, tools: dict[str, ModuleType]) -
         scenario="basic",
         sanitizer=sanitizer(redactor),
         redactor=redactor,
-        scan=tools["scan"].scan_text,
+        scan=tools["scan"].scan_recording,
         adapter_version="2.0.0",
         clock=ManualClock(1_800_000_000_000),
     )
@@ -418,6 +489,75 @@ def test_a_finding_stops_the_whole_recording(recorder: FixtureRecorder) -> None:
     assert not recorder.root.exists()
 
 
+def test_a_token_after_a_line_end_stops_it(recorder: FixtureRecorder) -> None:
+    recorder.add(ssh_exchange("first line\n" + "ghp_" + "a1B2" * 9))
+    with pytest.raises(FixtureError, match="github-token"):
+        recorder.save()
+    assert not recorder.root.exists()
+
+
+async def test_devices_named_like_fields_do_not_break_the_file(recorder: FixtureRecorder) -> None:
+    names = ["stdout", "path", "name", "command", "mac", "clients", "start", "whoami", "kens-tv"]
+    answers = {
+        "whoami": SshResult(0, json.dumps({"stdout": 1, "path": "stdout"})),
+        "list": SshResult(0, json.dumps([{"name": name, "mac": MAC} for name in names])),
+        "uci": SshResult(0, "dhcp.lan.start='100'\ndhcp.@host[0].name='start'"),
+        "map": SshResult(0, json.dumps({"kens-tv": {"up": 1}, "path": {"up": 0}})),
+    }
+
+    async def device(command: str, params: Mapping[str, str]) -> SshResult:
+        return answers[command]
+
+    def web(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"clients": {"path": {"name": "path"}}})
+
+    run = recording_ssh(device, recorder)
+    for command in answers:
+        await run(command, {"mac": MAC})
+    transport = RecordingTransport(httpx.MockTransport(web), recorder)
+    async with httpx.AsyncClient(transport=transport, base_url="http://192.0.2.254") as client:
+        await client.get("/clients", params={"name": "x"})
+    recorder.save()
+
+    exchanges = load_scenario(recorder.folder)
+    replay = replay_ssh(exchanges)
+    new = {"mac": pseudonym(MAC)}
+    assert json.loads((await replay("whoami", new)).stdout) == {"stdout": 1, "path": "host-01"}
+    listed = json.loads((await replay("list", new)).stdout)
+    assert [sorted(item) for item in listed] == [["mac", "name"]] * len(names)
+    assert not {item["name"] for item in listed} & set(names)
+    uci = (await replay("uci", new)).stdout
+    assert uci == "dhcp.lan.start='100'\ndhcp.@host[0].name='host-07'"
+    # A key that no field could have shows that these are names.
+    assert set(json.loads((await replay("map", new)).stdout)) == {"host-09", "host-02"}
+    async with httpx.AsyncClient(
+        transport=ReplayTransport(exchanges), base_url="http://10.77.0.1"
+    ) as client:
+        answer = await client.get("/clients", params={"name": "host-10"})
+        assert answer.json() == {"clients": {"host-02": {"name": "host-02"}}}
+
+
+async def test_a_form_in_an_answer_is_replayed(recorder: FixtureRecorder) -> None:
+    form = "application/x-www-form-urlencoded"
+    body = f"state=on+line%26&count=2&empty=&mac={quote(MAC)}&password=x"
+
+    def device(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"Content-Type": form})
+
+    transport = RecordingTransport(httpx.MockTransport(device), recorder)
+    async with httpx.AsyncClient(transport=transport) as client:
+        await client.get("http://192.0.2.254/state")
+    recorder.save()
+    replay = ReplayTransport(load_scenario(recorder.folder))
+    async with httpx.AsyncClient(transport=replay) as client:
+        answer = await client.get("http://10.77.0.1/state")
+    assert answer.headers["content-type"] == form
+    assert parse_qsl(answer.text, keep_blank_values=True) == [
+        ("state", "on line&"), ("count", "2"), ("empty", ""), ("mac", pseudonym(MAC)),
+        ("password", "REDACTED"),
+    ]  # fmt: skip
+
+
 def test_a_registered_value_that_only_the_whole_file_shows_stops_it(
     recorder: FixtureRecorder, redactor: Redactor
 ) -> None:
@@ -530,13 +670,13 @@ async def test_the_recorder_shares_the_login_budget_of_the_service(
         return httpx.Response(200, json={"nodes": [{"mac": MAC, "nickname": "Attic"}]})
 
     async def record(scenario: str, root: str) -> list[Path]:
+        redactor = Redactor()
         files: list[Path] = await tools["record"].record(
             "deco",
             scenario,
             environ=home,
-            secrets=lambda redactor: MemorySecretStore(
-                {"deco/password": PHRASE}, on_read=redactor.register
-            ),
+            redactor=redactor,
+            secrets=MemorySecretStore({"deco/password": PHRASE}, on_read=redactor.register),
             root=tmp_path / root,
             entries=[AdapterEntry("deco", "planted_deco", "deco", ("password",))],
             network=lambda: httpx.MockTransport(device),
@@ -553,7 +693,7 @@ async def test_the_recorder_shares_the_login_budget_of_the_service(
         await record("other", "one")
     assert contacts == []
 
-    files = await record("probe", "one")
+    files = await record("probe", "one/fixtures")
     assert [path.name for path in files] == ["001-post-login.json", "002-get-nodes.json"]
     text = "".join(path.read_text() for path in files)
     assert PHRASE not in text and MAC not in text and "Attic" not in text
@@ -563,3 +703,77 @@ async def test_the_recorder_shares_the_login_budget_of_the_service(
         await record("probe", "two")
     assert contacts == ["/login", "/nodes"]
     assert not (tmp_path / "two").exists()
+
+
+@pytest.mark.parametrize("mode", ["shadow", "primary"])
+async def test_a_scenario_that_writes_needs_primary_mode(
+    tools: dict[str, ModuleType], home: dict[str, str], tmp_path: Path, mode: str
+) -> None:
+    contacts: list[str] = []
+
+    def device(request: httpx.Request) -> httpx.Response:
+        contacts.append(request.method)
+        return httpx.Response(200, json={})
+
+    async def change(adapter: Any) -> None:
+        contacts.append("callback")
+        await adapter.ctx.http.put("http://192.0.2.9/reservation", json={"mac": MAC})
+
+    module = sys.modules["planted_deco.adapter"]
+    module.RECORDINGS = {  # type: ignore[attr-defined]
+        "change": Recording(change, "write"),
+        "undeclared": change,
+    }
+    built: list[object] = []
+    module.create = lambda build: built.append(build) or ProbeAdapter()  # type: ignore[attr-defined]
+
+    async def record(scenario: str, **entry: Any) -> list[Path]:
+        files: list[Path] = await tools["record"].record(
+            "deco",
+            scenario,
+            environ=home,
+            redactor=Redactor(),
+            secrets=MemorySecretStore({"deco/password": PHRASE}),
+            root=tmp_path / "fixtures",
+            entries=[AdapterEntry("deco", "planted_deco", "deco", **entry)],
+            network=lambda: httpx.MockTransport(device),
+        )
+        return files
+
+    with closing(open_read_write(Path(home["HS_HOME"]) / "data/homesentinel.db")) as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES (?, ?, 1, 'x')",
+            ("runtime.mode", json.dumps(mode)),
+        )
+    refused = tools["record"].RecordingError
+    with pytest.raises(refused, match="reads or writes"):
+        await record("undeclared")
+    if mode == "shadow":
+        with pytest.raises(refused, match="no scenario that writes"):
+            await record("change")
+        with pytest.raises(refused, match="not be contacted"):
+            await record("probe", primary_only=True)
+        assert contacts == [] and built == []
+    else:
+        assert [path.name for path in await record("change")] == ["001-put-reservation.json"]
+        assert contacts == ["callback", "PUT"]
+
+
+def test_the_command_logs_without_a_traceback_or_a_secret(
+    tools: dict[str, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    async def record(*arguments: Any, redactor: Redactor, **more: Any) -> list[Path]:
+        redactor.register("deco/password", PHRASE)
+        logging.getLogger("homesentinel.x").error("failed %s", PHRASE, exc_info=ValueError(PHRASE))
+        raise RuntimeError(PHRASE)
+
+    logger = logging.getLogger("homesentinel")
+    monkeypatch.setattr(logger, "handlers", [])
+    monkeypatch.setattr(tools["record"], "record", record)
+    monkeypatch.setattr(tools["record"], "refusal", lambda *_: None)
+    assert tools["record"].main(["deco", "--scenario", "probe"]) == 1
+    shown = capsys.readouterr().err
+    assert "failed" in shown and "RuntimeError" in shown
+    assert PHRASE not in shown and "Traceback" not in shown

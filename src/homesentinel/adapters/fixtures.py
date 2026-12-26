@@ -13,8 +13,8 @@ from base64 import b64decode, b64encode
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-from urllib.parse import parse_qsl
+from typing import Any, Literal
+from urllib.parse import parse_qsl, urlencode
 
 import httpx
 
@@ -85,6 +85,9 @@ _KINDS: Mapping[str, str] = {
 }  # fmt: skip
 # Under these the names are public data of Ookla, or interfaces of the router.
 _PUBLIC_PARENTS = frozenset({"server", "interface"})
+# Under these an object is a map from the name of a device to what is known about it, if every value
+# in it is an object.
+_MAPS_BY_NAME = frozenset({"clients", "devices", "hosts", "leases", "stations"})
 _NOT_A_NAME = frozenset({"", "*", "-", "unknown", "none", "null", "root", "admin"})
 _PLACEHOLDER = re.compile(r"(?:host|ssid|user|id|cell|pci|arfcn|section)[-_][0-9]{1,5}|REDACTED")
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]++(?:@|%40)(?:[\w-]++\.)+[A-Za-z]{2,}")
@@ -106,14 +109,31 @@ _LEASE = re.compile(
 _LEASE_SERVER = re.compile(r"^duid \S+", re.MULTILINE)
 _SECTION = re.compile(r"\b(?P<package>dhcp|wireless)\.(?P<section>[A-Za-z0-9_]+)(?=[.=])")
 _ANONYMOUS_SECTION = re.compile(r"cfg[0-9a-f]+|hs_[0-9a-f]{12}")
-# A name in text, and its value: `a='b' 'c'`, `a=b`, `"a": "b"` or `a: b c`.
+# A name in text, and its value: `a='b' 'c'`, `a=b`, `"a": "b"`, `a: b c` or `option a 'b'`.
 _ASSIGNMENT = re.compile(
-    r"""(?<![\w.@\[\]-])(?P<name>[A-Za-z][\w.@\[\]-]*+)["']?[ \t]*+(?P<separator>[=:])[ \t]*+"""
+    r"""(?<![\w.@\[\]-])(?P<name>[A-Za-z][\w.@\[\]-]*+)"""
+    r"""(?:["']?[ \t]*+(?P<separator>[=:])[ \t]*+|[ \t]++(?=["']))"""
 )
-_QUOTED_VALUES = re.compile(r"""'[^'\n]*'(?: '[^'\n]*')*|"[^"\n]*\"""")
-_WORD = re.compile(r"""[^\s,;&"']*""")
+# A word as a shell reads it, which is how UCI prints a value: 'it'\\''s' is one word. A JSON
+# string is one as well.
+_QUOTED_WORD = re.compile(
+    r"""(?=["'])(?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[^\s'"\\,;&}\]])+""", re.DOTALL
+)
+_WORD_PART = re.compile(r"""'([^']*)'|"((?:[^"\\]|\\.)*)"|\\(.)""", re.DOTALL)
+_WORD = re.compile(r"""[^\s,;&"]*""")
 _LINE = re.compile(r"[^\n]*")
-_QUOTED = re.compile(r"""(['"])([^'"\n]*)\1""")
+# An unquoted secret can hold spaces and punctuation, so it ends where the next name begins.
+_UNTIL_NEXT_NAME = re.compile(r"(?:(?![ \t&;,][\w.@\[\]-]++=)[^\n])*")
+_UCI_KEY = re.compile(r"^(?:dhcp|wireless|network|system)\.[\w.@\[\]-]+(?==)", re.MULTILINE)
+_FIELD_END = re.compile(r"""["']?[ \t]*[=:]""")
+_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
+# An address without separators is known only by the name before it.
+_NAMED_MAC = re.compile(
+    r"""(?:mac|bssid|hwaddr|lladdr)[\w-]{0,30}["']?\s{0,3}[:= ]\s{0,3}[\["']{0,4}"""
+    r"""((?:[0-9a-f]{12}[\s"',]{1,4})*[0-9a-f]{12})(?![0-9a-z])""",
+    re.IGNORECASE,
+)
+_DIGITS_OF_MAC = re.compile(r"(?<![0-9A-Za-z])[0-9A-Fa-f]{12}(?![0-9A-Za-z])")
 
 
 def _simple(name: str) -> str:
@@ -168,16 +188,27 @@ class Sanitizer:
     def exchange(self, exchange: Exchange) -> tuple[Exchange, list[str]]:
         """Return a sanitized copy, and the MAC pseudonyms in it."""
         self._macs = set()
-        request = self._mapping({**exchange.request, "path": ""}, "")
-        if "path" in exchange.request:
-            request["path"] = self._path(exchange.request["path"])
-        else:
-            del request["path"]
-        response = self._mapping(exchange.response, "")
+        request = {key: self._part(key, item) for key, item in exchange.request.items()}
+        response = {key: self._part(key, item) for key, item in exchange.response.items()}
         return Exchange(exchange.operation, request, response), sorted(self._macs)
 
-    def text(self, text: str) -> str:
-        """Sanitize text that has no name, such as the output of a command."""
+    def _part(self, name: str, value: Any) -> object:
+        """Sanitize one part of an exchange. The names of the parts are the file format."""
+        if name in ("method", "command"):  # words of the protocol, which a replay looks up
+            if not _PROTOCOL_WORD.fullmatch(value):
+                raise FixtureError(f"the {name} of an exchange has an unknown form")
+            return value
+        if name == "path":
+            return self._path(value)
+        if name in ("headers", "query", "form", "params"):
+            return self._mapping(value, name, fields=True)
+        return self._value(value, name)
+
+    def text(self, text: str, *, fields: bool = False) -> str:
+        """Sanitize text that has no name, such as the output of a command.
+
+        With ``fields`` the text can be a word of the protocol, as in ``_plain``.
+        """
         if parsed := _json_container(text):
             return _compact(self._value(parsed[0], ""))
         if "\n" in text and any(line.startswith(("{", "[")) for line in text.split("\n")):
@@ -186,7 +217,9 @@ class Sanitizer:
         text = _LEASE.sub(self._lease, text)
         text = _LEASE_SERVER.sub(f"duid {REDACTED}", text)
         text = _SECTION.sub(self._section, text)
-        return self._plain(self._assignments(text))
+        for match in _NAMED_MAC.finditer(text):
+            self._know_macs(match[1])
+        return self._plain(self._assignments(text), fields=fields)
 
     # Data with names.
 
@@ -209,10 +242,16 @@ class Sanitizer:
         clean = self._redactor.fixture(value)
         return value if clean == value else REDACTED
 
-    def _mapping(self, value: Mapping[Any, Any], name: str) -> dict[str, Any]:
+    def _mapping(
+        self, value: Mapping[Any, Any], name: str, *, fields: bool = False
+    ) -> dict[str, Any]:
+        """Sanitize an object. With ``fields`` its keys are certainly names of fields."""
         clean: dict[str, Any] = {}
+        by_name = not fields and self._is_map_by_name(value, name)
         for key, item in value.items():
-            new = self._plain(self._redacted(str(key)))
+            self._know_macs(str(key))
+            new = self._name("host", str(key)) if by_name else None
+            new = new or self._plain(self._redacted(str(key)), fields=True)
             if new in clean:
                 raise FixtureError("two names became the same one")
             # Whatever stands under a denied name goes, whatever its shape.
@@ -221,6 +260,18 @@ class Sanitizer:
             else:
                 clean[new] = self._value(item, str(key), name)
         return clean
+
+    def _is_map_by_name(self, value: Mapping[Any, Any], name: str) -> bool:
+        """Tell whether the keys are names of devices, and not of fields.
+
+        A key that was seen as a name is no proof, because a device can be called ``path``. One
+        that could not be the name of a field is.
+        """
+        if not value or not all(isinstance(item, Mapping) for item in value.values()):
+            return False
+        return _simple(name) in _MAPS_BY_NAME or any(
+            str(key) in self._names and not _IDENTIFIER.fullmatch(str(key)) for key in value
+        )
 
     def _is_denied(self, name: str) -> bool:
         simple = _simple(name)
@@ -231,8 +282,8 @@ class Sanitizer:
     def _kind(self, name: str, parent: str = "") -> str | None:
         simple = _simple(name)
         if "ssid" in simple:
-            return None if "bssid" in simple else "ssid"
-        kind = _KINDS.get(simple) or ("mac" if "mac" in simple else None)
+            return "mac" if "bssid" in simple else "ssid"
+        kind = _KINDS.get(simple) or ("mac" if re.search("mac|hwaddr|lladdr", simple) else None)
         return None if kind == "host" and _simple(parent) in _PUBLIC_PARENTS else kind
 
     def _named(self, kind: str, value: object) -> object:
@@ -251,12 +302,10 @@ class Sanitizer:
         if REDACTED in clean:
             return REDACTED
         if kind == "mac":
-            if not re.fullmatch("[0-9A-Fa-f]{12}", clean):
-                return None
-            digits = self._mac(clean)
-            return digits.upper() if clean != clean.lower() else digits
+            self._know_macs(clean)
+            return None
         if (
-            clean.lower() in _NOT_A_NAME
+            clean.lower() in _NOT_A_NAME | self._known_macs
             or _PLACEHOLDER.fullmatch(clean)
             or (kind == "section" and _ANONYMOUS_SECTION.fullmatch(clean))
             or (kind != "id" and _is_address(clean))
@@ -306,8 +355,8 @@ class Sanitizer:
         """Sanitize a path. Its parts go one by one, or a ``;stok=`` would take all that follow."""
         whole = str(self._redactor.fixture(path))
         if _ACCOUNT_MARKER in whole:
-            return self._plain(_MARKER.sub(REDACTED, whole))
-        return "/".join(self.text(part) for part in path.split("/"))
+            return self._plain(_MARKER.sub(REDACTED, whole), fields=True)
+        return "/".join(self.text(part, fields=True) for part in path.split("/"))
 
     def _lease(self, match: re.Match[str]) -> str:
         if not _is_address(match["ip"]):
@@ -336,37 +385,78 @@ class Sanitizer:
             pieces.append(text[position : match.end()])
             position = match.end()
             name = re.split(r"[.\]]", match["name"])[-1]
-            denied, kind = self._is_denied(name), self._kind(name)
-            if not denied and kind is None:
-                continue
-
-            def replaced(old: str, denied: bool = denied, kind: str = kind or "") -> str:
-                if not old or old == REDACTED:
-                    return old
-                return REDACTED if denied else self._name_in_text(kind, old)
-
-            if quoted := _QUOTED_VALUES.match(text, position):
-                position = quoted.end()
-                pieces.append(
-                    _QUOTED.sub(lambda part: part[1] + replaced(part[2]) + part[1], quoted[0])
+            kind = self._kind(name)
+            denied = self._is_denied(name) or (kind != "ssid" and is_secret_name(match["name"]))
+            if denied or kind is not None:
+                value, position = self._assigned(
+                    text, position, match["separator"] or "", denied, kind
                 )
+                pieces.append(value)
                 continue
-            # The name of a network often has spaces.
-            shape = _LINE if match["separator"] == ":" or kind == "ssid" else _WORD
-            if found := shape.match(text, position):
-                position = found.end()
-                pieces.append(replaced(found[0].rstrip()))
+            word = _QUOTED_WORD.match(text, position)
+            if word and "\\" in word[0] and self._hides_a_secret(word[0]):
+                pieces.append(f"'{REDACTED}'")
+                position = word.end()
         return "".join([*pieces, text[position:]])
 
-    def _plain(self, text: str) -> str:
-        """Replace what is recognized by its shape, and every name that was seen before."""
+    def _assigned(
+        self, text: str, position: int, separator: str, denied: bool, kind: str | None
+    ) -> tuple[str, int]:
+        """Return the new value that begins here, and where the old one ends."""
+
+        def replaced(old: str) -> str:
+            if not old or old == REDACTED:
+                return old
+            return REDACTED if denied else self._name_in_text(kind or "", old)
+
+        words = []
+        while word := _QUOTED_WORD.match(text, position):  # a list has a space between its words
+            old = _unquoted(word[0])
+            new = replaced(old)
+            words.append(word[0] if new == old else word[0][0] + new + word[0][0])
+            position = word.end()
+            if text[position : position + 2] not in (" '", ' "'):
+                break
+            position += 1
+        if text[position : position + 1] in ("'", '"'):  # it never closes
+            end = len(text) if denied else _end(_LINE, text, position)
+            return " ".join([*words, REDACTED]), end
+        if words:
+            return " ".join(words), position
+        # The name of a network often has spaces.
+        shape = _LINE if separator == ":" or kind == "ssid" else _WORD
+        end = _end(_UNTIL_NEXT_NAME if denied and separator == "=" else shape, text, position)
+        old = text[position:end]
+        return replaced(old.rstrip()) + old[len(old.rstrip()) :], end
+
+    def _hides_a_secret(self, word: str) -> bool:
+        """Tell whether quoting splits something that would be replaced in plain text."""
+        text = _unquoted(word)
+        return _ACCOUNT_MARKER in str(self._redactor.fixture(text)) or any(
+            name in text and name not in word for name in self._names
+        )
+
+    def _plain(self, text: str, *, fields: bool = False) -> str:
+        """Replace what is recognized by its shape, and every name that was seen before.
+
+        With ``fields`` the text can be a word of the protocol, such as a key or a part of a path.
+        A device can have the same name, so only names that no field could have are replaced.
+        """
         text = _EMAIL.sub(_FAKE_EMAIL, text)
-        if names := [name for name in self._names if name in text]:
+        names = [name for name in self._names if name in text]
+        if fields:
+            names = [name for name in names if not _IDENTIFIER.fullmatch(name)]
+        if names:
             names.sort(key=len, reverse=True)
             pattern = "|".join(re.escape(name) for name in names)
-            text = re.sub(
-                rf"(?<![\w-])(?:{pattern})(?![\w-])", lambda match: self._names[match[0]], text
-            )
+            keys = [match.span() for match in _UCI_KEY.finditer(text)]
+
+            def named(match: re.Match[str]) -> str:
+                in_key = any(start <= match.start() < end for start, end in keys)
+                is_key = _simple(match[0]) in _KINDS and _FIELD_END.match(text, match.end())
+                return match[0] if in_key or is_key else self._names[match[0]]
+
+            text = re.sub(rf"(?<![\w-])(?:{pattern})(?![\w-])", named, text)
         text = _IPV6.sub(self._ipv6, text)
         text = _IPV4.sub(self._ipv4, text)
         text = _OCTETS.sub(self._octets, text)
@@ -374,6 +464,10 @@ class Sanitizer:
         return _BARE_MAC.sub(self._bare_mac, text)
 
     # Addresses.
+
+    def _know_macs(self, text: str) -> None:
+        """Remember the addresses without separators, so that ``_bare_mac`` replaces them."""
+        self._known_macs.update(digits.lower() for digits in _DIGITS_OF_MAC.findall(text))
 
     def _mac(self, digits: str) -> str:
         """Return the bare digits of the pseudonym."""
@@ -448,6 +542,22 @@ class Sanitizer:
         return f"2001:db8::{self._number('ipv6', str(address)):x}"
 
 
+def _end(shape: re.Pattern[str], text: str, position: int) -> int:
+    match = shape.match(text, position)
+    return match.end() if match else position
+
+
+def _unquoted(word: str) -> str:
+    """Return what a quoted word stands for."""
+
+    def part(match: re.Match[str]) -> str:
+        if match[1] is not None:
+            return match[1]
+        return match[3] if match[2] is None else re.sub(r"\\(.)", r"\1", match[2], flags=re.DOTALL)
+
+    return _WORD_PART.sub(part, word)
+
+
 def _identifies(address: ipaddress.IPv4Address) -> bool:
     """Tell whether the address can belong to a device, unlike a netmask or an example."""
     documentation = ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
@@ -484,6 +594,7 @@ def _compact(value: object) -> str:
 # Recording.
 
 _NAME = re.compile("[a-z0-9]+(?:[_-][a-z0-9]+)*")
+_PROTOCOL_WORD = re.compile("[A-Z]+|[a-z0-9]+(?:[_-][a-z0-9]+)*")
 
 
 @dataclass
@@ -553,7 +664,7 @@ class FixtureRecorder:
 
     def _check(self, path: Path, text: str) -> None:
         """Step 6. The finding is not shown, because the file does not exist."""
-        findings = self.scan(path.name, text)
+        findings = self.scan(str(path), text)
         if findings:
             rules = sorted({str(getattr(finding, "rule", "unknown")) for finding in findings})
             raise FixtureError(f"nothing was saved: {path.name} has {', '.join(rules)}")
@@ -643,7 +754,52 @@ def recording_ssh(run: SshExec, recorder: FixtureRecorder) -> SshExec:
     return recorded
 
 
+@dataclass(frozen=True)
+class Recording:
+    """A scenario that an adapter module offers in ``RECORDINGS``, by its name.
+
+    ``kind`` is ``write`` if anything in ``run`` changes a device or a service. Shadow mode refuses
+    such a scenario before anything is contacted.
+    """
+
+    run: Callable[[Any], Awaitable[object]]  # gets the adapter
+    kind: Literal["read", "write"]
+
+
 # Replay.
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_exchange(request: Any, response: Any) -> bool:
+    """Tell whether a replay can use the exchange. The format is in ``fixtures/README.md``."""
+    if not isinstance(request, dict) or not isinstance(response, dict):
+        return False
+    if "command" in request:
+        return (
+            request.keys() == {"command", "params"}
+            and isinstance(request["command"], str)
+            and isinstance(request["params"], dict)
+            and response.keys() == {"exit_status", "stdout", "stderr"}
+            and _is_int(response["exit_status"])
+            and isinstance(response["stdout"], str)
+            and isinstance(response["stderr"], str)
+        )
+    return (
+        isinstance(request.get("method"), str)
+        and isinstance(request.get("path"), str)
+        and isinstance(request.get("query", {}), dict)
+        and _is_int(response.get("status"))
+        and all(
+            isinstance(part.get("headers"), dict)
+            and len(part.keys() & {"json", "form", "text"}) <= 1
+            and isinstance(part.get("form", {}), dict)
+            and isinstance(part.get("text", ""), str)
+            for part in (request, response)
+        )
+    )
 
 
 def load_scenario(folder: Path) -> list[Exchange]:
@@ -653,8 +809,11 @@ def load_scenario(folder: Path) -> list[Exchange]:
         try:
             data = json.loads(path.read_text())
             exchange = Exchange(data["meta"]["operation"], data["request"], data["response"])
+            usable = isinstance(exchange.operation, str)
         except (ValueError, KeyError, TypeError):
-            raise FixtureError(f"{path} is not a fixture file") from None
+            usable = False
+        if not usable or not _is_exchange(exchange.request, exchange.response):
+            raise FixtureError(f"{path} is not a fixture file")
         exchanges.append(exchange)
     if not exchanges:
         raise FixtureError(f"{folder} has no fixture files")
@@ -711,7 +870,12 @@ class ReplayTransport(httpx.AsyncBaseTransport):
             )
 
         answer = self._script.answer(f"{request.method} {request.url.path}", matches)
-        content = _compact(answer["json"]) if "json" in answer else answer.get("text", "")
+        if "json" in answer:
+            content = _compact(answer["json"])
+        elif "form" in answer:
+            content = urlencode(answer["form"])
+        else:
+            content = answer.get("text", "")
         return httpx.Response(answer["status"], headers=answer["headers"], content=content)
 
 

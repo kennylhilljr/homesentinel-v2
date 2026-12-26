@@ -20,6 +20,7 @@ from base64 import b64encode
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 _SKIPPED_FOLDERS = {".git", ".venv", "node_modules", "__pycache__"}
 _GITLINK = "160000"
@@ -82,6 +83,8 @@ _PRIVATE_V4 = tuple(
     )
 )
 _PRIVATE_V6 = (ipaddress.IPv6Network("fc00::/7"), ipaddress.IPv6Network("fe80::/10"))
+_GENERIC_V6 = frozenset({"fc00::/7", "fd00::/8", "fe80::/10", "fe80::/64"})
+_PREFIX_LENGTH = re.compile("/[0-9]{1,3}(?![0-9])")
 _FIXTURE_NETWORK = ipaddress.IPv4Network("10.77.0.0/24")
 
 # MAC addresses. macOS drops the leading zero of an octet, but only between colons.
@@ -92,6 +95,15 @@ _MAC = re.compile(
     r"|[0-9A-Fa-f]{1,2}(?::[0-9A-Fa-f]{1,2}){5,}(?![0-9A-Za-z])"
     r"|[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![0-9A-Za-z.]))"
 )
+# Twelve digits alone can be any number, but not after the name of such a field.
+_BARE_MAC = re.compile(r"(?<![0-9A-Za-z])[0-9A-Fa-f]{12}(?![0-9A-Za-z])")
+_MAC_NAME = re.compile("(?<!h)mac|bssid|hwaddr|lladdr", re.IGNORECASE)
+_NAMED_MAC = re.compile(
+    r"""(?:(?<!h)mac|bssid|hwaddr|lladdr)[\w-]{0,30}["']?\s{0,3}[:= ]\s{0,3}[\["']{0,4}"""
+    r"""((?:[0-9a-f]{12}[\s"',]{1,4})*[0-9a-f]{12})(?![0-9a-z])""",
+    re.IGNORECASE,
+)
+_ESCAPE = re.compile(r"""\\+(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([abfnrtv/"']))""")
 _FINGERPRINT_OCTETS = 16  # the shortest; a DUID that ends with a MAC address has 14
 _INVENTED_MACS = frozenset({"aabbccddeeff", "112233445566", "020000aabbcc"})
 # 02:00:00:00:00:xx, and the documentation range of RFC 7042.
@@ -110,17 +122,99 @@ def _is_invented(bare: str) -> bool:
     )  # the last one covers the null and the broadcast address
 
 
-def _fixture_macs(text: str) -> frozenset[str]:
-    """Return the pseudonyms that a fixture file lists in ``meta.macs``.
+def _is_exchange(data: Any) -> bool:
+    """Tell whether this is a recorded exchange in the format of ``fixtures/README.md``."""
+    if not isinstance(data, dict) or data.keys() != {"meta", "request", "response"}:
+        return False
+    meta, request, response = data["meta"], data["request"], data["response"]
+    if not all(isinstance(part, dict) for part in (meta, request, response)):
+        return False
+    names = ("integration", "operation", "recorded_at", "adapter_version")
+    if not all(isinstance(meta.get(name), str) for name in names) or meta.get("synthesized"):
+        return False
+    if "command" in request:
+        return "params" in request and response.keys() == {"exit_status", "stdout", "stderr"}
+    return {"method", "path", "headers"} <= request.keys() and {"status", "headers"} <= (
+        response.keys()
+    )
+
+
+def exchange_macs(text: str) -> frozenset[str]:
+    """Return the pseudonyms that a recorded exchange lists in ``meta.macs``.
 
     A pseudonym keeps the vendor part, so nothing in it shows that it is one. The recorder lists
-    those that it made, and an address that it missed is not on the list.
+    those that it made, and an address that it missed is not on the list. Any flaw in the file
+    makes the list void.
     """
     try:
-        meta = json.loads(text)["meta"]
-        return frozenset(_bare(mac) for mac in meta["macs"])
-    except (ValueError, KeyError, TypeError, RecursionError):
+        data = json.loads(text)
+    except (ValueError, RecursionError):
         return frozenset()
+    macs = data["meta"].get("macs") if _is_exchange(data) else None
+    if not isinstance(macs, list) or not all(
+        isinstance(mac, str) and re.fullmatch("[0-9a-f]{2}(?::[0-9a-f]{2}){5}", mac) for mac in macs
+    ):
+        return frozenset()
+    return frozenset(_bare(mac) for mac in macs)
+
+
+_FIXTURE_FILE = re.compile("[0-9]{3}-[a-z0-9_-]+[.]json")
+
+
+def _is_fixture_file(path: Path) -> bool:
+    """Tell whether this is `fixtures/<integration>/<scenario>/NNN-<operation>.json`.
+
+    In a repository `fixtures` must be at its root.
+    """
+    path = Path(os.path.abspath(path))
+    if not _FIXTURE_FILE.fullmatch(path.name) or len(path.parts) < 5:
+        return False
+    tree = path.parents[2]
+    root = next((folder for folder in path.parents if (folder / ".git").exists()), tree.parent)
+    return tree.name == "fixtures" and tree.parent == root
+
+
+def _named_macs(text: str) -> frozenset[str]:
+    """Return the addresses without separators that JSON has under the name of a MAC field."""
+    found: set[str] = set()
+
+    def walk(value: Any, name: str) -> None:
+        if isinstance(value, dict):
+            if _MAC_NAME.search(name):
+                found.update(key.lower() for key in value if _BARE_MAC.fullmatch(key))
+            for key, item in value.items():
+                walk(item, key)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item, name)
+        elif isinstance(value, str) and _MAC_NAME.search(name) and _BARE_MAC.fullmatch(value):
+            found.add(value.lower())
+
+    try:
+        walk(json.loads(text), "")
+    except (ValueError, RecursionError):
+        return frozenset()
+    return frozenset(found)
+
+
+def _unescaped(line: str) -> str:
+    """Undo the escapes of JSON and of source code, however often they were applied.
+
+    Otherwise the "n" of an escaped line end would belong to the word that follows it.
+    """
+
+    def plain(match: re.Match[str]) -> str:
+        code = match[1] or match[2]
+        if code:
+            return chr(int(code, 16))
+        return match[3] if match[3] in "/\"'" else " "
+
+    for _ in range(3):
+        new = _ESCAPE.sub(plain, line)
+        if new == line:
+            break
+        line = new
+    return line
 
 
 def _private_addresses(line: str) -> Iterator[None]:
@@ -139,8 +233,11 @@ def _private_addresses(line: str) -> Iterator[None]:
             address6 = ipaddress.IPv6Address(match[0])
         except ValueError:
             continue
-        whole_range = line.startswith("/", match.end()) and int(address6) & ((1 << 64) - 1) == 0
-        if not whole_range and any(address6 in net for net in _PRIVATE_V6):
+        suffix = _PREFIX_LENGTH.match(line, match.end())
+        # As above, but a prefix of one site names that site.
+        if suffix and match[0].lower() + suffix[0] in _GENERIC_V6:
+            continue
+        if any(address6 in net for net in _PRIVATE_V6):
             yield None
 
 
@@ -161,24 +258,41 @@ def _real_macs(line: str, allowed: frozenset[str]) -> Iterator[None]:
             yield None
 
 
-def scan_text(name: str, text: str) -> list[Finding]:
-    """Return what is wrong with this text, at most once for each line and rule."""
-    allowed = _fixture_macs(text) if name.endswith(".json") else frozenset()
+def scan_text(name: str, text: str, macs: frozenset[str] = frozenset()) -> list[Finding]:
+    """Return what is wrong with this text, at most once for each line and rule.
+
+    ``macs`` are pseudonyms, as bare digits, which are no finding.
+    """
+    named = _named_macs(text) if name.endswith(".json") else frozenset()
     found: dict[Finding, None] = {}
-    for number, line in enumerate(text.split("\n"), 1):
-        for rule, shape in _SHAPES:
-            if shape.search(line):
-                found[Finding(name, number, rule)] = None
-        for _ in _private_addresses(line):
-            found[Finding(name, number, "private-address")] = None
-        for _ in _real_macs(line, allowed):
-            found[Finding(name, number, "mac-address")] = None
+    for number, raw in enumerate(text.split("\n"), 1):
+        for line in dict.fromkeys((raw, _unescaped(raw))):
+            for rule, shape in _SHAPES:
+                if shape.search(line):
+                    found[Finding(name, number, rule)] = None
+            for _ in _private_addresses(line):
+                found[Finding(name, number, "private-address")] = None
+            for _ in _real_macs(line, macs):
+                found[Finding(name, number, "mac-address")] = None
+            bare = {
+                mac for match in _NAMED_MAC.finditer(line) for mac in _BARE_MAC.findall(match[1])
+            }
+            bare |= {mac for mac in _BARE_MAC.findall(line) if mac.lower() in named}
+            if any(mac.lower() not in macs and not _is_invented(mac.lower()) for mac in bare):
+                found[Finding(name, number, "mac-address")] = None
     return list(found)
 
 
-def scan_bytes(name: str, data: bytes) -> list[Finding]:
+def scan_recording(name: str, text: str) -> list[Finding]:
+    """Scan an exchange that the recorder is about to write, so its pseudonyms are trusted."""
+    return scan_text(name, text, exchange_macs(text))
+
+
+def scan_bytes(name: str, data: bytes, *, fixture: bool = False) -> list[Finding]:
+    """Scan a file. ``fixture`` tells that it is in the place of a recorded exchange."""
     encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8"
-    return scan_text(name, data.decode(encoding, errors="replace"))
+    text = data.decode(encoding, errors="replace")
+    return scan_recording(name, text) if fixture else scan_text(name, text)
 
 
 # What to scan.
@@ -233,12 +347,13 @@ def scan_path(path: Path) -> tuple[int, list[Finding]]:
     count, findings = 0, []
     for file in files:
         count += 1
-        findings += scan_bytes(str(file), _read(file))
+        findings += scan_bytes(str(file), _read(file), fixture=_is_fixture_file(file))
     return count, findings
 
 
 def scan_staged(folder: Path) -> tuple[int, list[Finding]]:
     """Scan the content in the index, which can differ from the files in the folder."""
+    root = Path(os.fsdecode(_git(folder, "rev-parse", "--show-toplevel").rstrip(b"\n")))
     listed = _git(
         folder, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev",
         "--diff-filter=AMT",
@@ -249,7 +364,9 @@ def scan_staged(folder: Path) -> tuple[int, list[Finding]]:
         if mode == _GITLINK:
             continue
         count += 1
-        findings += scan_bytes(os.fsdecode(name), _git(folder, "cat-file", "blob", blob))
+        data = _git(folder, "cat-file", "blob", blob)
+        file = os.fsdecode(name)
+        findings += scan_bytes(file, data, fixture=_is_fixture_file(root / file))
     return count, findings
 
 
