@@ -1,6 +1,7 @@
 """Recording, sanitizing and replay of fixtures (spec 4.6)."""
 
 import hashlib
+import io
 import json
 import logging
 import sys
@@ -20,6 +21,7 @@ from homesentinel.adapters.fixtures import (
     Exchange,
     FixtureError,
     FixtureRecorder,
+    Layout,
     Recording,
     RecordingTransport,
     ReplayTransport,
@@ -66,8 +68,8 @@ def redactor() -> Redactor:
     return redactor
 
 
-def sanitizer(redactor: Redactor, integration: str = "router", **more: str) -> Sanitizer:
-    values = {
+def sanitizer(redactor: Redactor, integration: str = "router", **more: Any) -> Sanitizer:
+    values: dict[str, Any] = {
         "subnet": "192.0.2.0/24",
         "gateway": "192.0.2.254",
         "fixture_subnet": "10.77.0.0/24",
@@ -498,6 +500,10 @@ def test_a_token_after_a_line_end_stops_it(recorder: FixtureRecorder) -> None:
 
 async def test_devices_named_like_fields_do_not_break_the_file(recorder: FixtureRecorder) -> None:
     names = ["stdout", "path", "name", "command", "mac", "clients", "start", "whoami", "kens-tv"]
+    recorder.sanitizer = sanitizer(
+        recorder.redactor,
+        layout=Layout(("/clients",), frozenset({"stdout", "path"}), frozenset({"map"})),
+    )
     answers = {
         "whoami": SshResult(0, json.dumps({"stdout": 1, "path": "stdout"})),
         "list": SshResult(0, json.dumps([{"name": name, "mac": MAC} for name in names])),
@@ -528,13 +534,135 @@ async def test_devices_named_like_fields_do_not_break_the_file(recorder: Fixture
     assert not {item["name"] for item in listed} & set(names)
     uci = (await replay("uci", new)).stdout
     assert uci == "dhcp.lan.start='100'\ndhcp.@host[0].name='host-07'"
-    # A key that no field could have shows that these are names.
     assert set(json.loads((await replay("map", new)).stdout)) == {"host-09", "host-02"}
     async with httpx.AsyncClient(
         transport=ReplayTransport(exchanges), base_url="http://10.77.0.1"
     ) as client:
         answer = await client.get("/clients", params={"name": "host-10"})
         assert answer.json() == {"clients": {"host-02": {"name": "host-02"}}}
+
+
+LEARN = [{"hostname": "officeprinter"}, {"hostname": "Office Printer"}, {"hostname": "a/b"}]
+
+
+async def record_http(
+    recorder: FixtureRecorder, answers: Mapping[str, Any], headers: Mapping[str, str] | None = None
+) -> list[Path]:
+    def web(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=answers[request.url.path], headers=headers)
+
+    transport = RecordingTransport(httpx.MockTransport(web), recorder)
+    async with httpx.AsyncClient(transport=transport, base_url="http://192.0.2.254") as client:
+        for path in answers:
+            await client.get(path)
+    return recorder.save()
+
+
+@pytest.mark.parametrize("routes", [(), ("/devices/{hostname}", "/devices/{hostname}/state")])
+async def test_a_device_name_in_a_path_is_replaced(
+    recorder: FixtureRecorder, routes: tuple[str, ...]
+) -> None:
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=Layout(routes))
+    # The path comes before the answer that shows what is a name.
+    paths = ["/devices/officeprinter", "/devices/officeprinter/state", "/devices/Office Printer"]
+    files = await record_http(recorder, {path: {} for path in paths} | {"/list": LEARN})
+    assert [path.name for path in files[:3]] == [
+        "001-get-host-01.json", "002-get-state.json", "003-get-host-02.json",
+    ]  # fmt: skip
+    for path in files:
+        assert "printer" not in (path.name + path.read_text()).lower()
+    assert json.loads(files[1].read_text())["request"]["path"] == "/devices/host-01/state"
+
+
+async def test_only_a_declared_route_keeps_a_part_that_is_also_a_name(redactor: Redactor) -> None:
+    def path_of(path: str, *routes: str) -> str:
+        made = sanitizer(redactor, layout=Layout(routes))
+        made.text(json.dumps([{"hostname": "devices"}, *LEARN]))
+        exchange = Exchange("", {"method": "GET", "path": path, "headers": {}}, {})
+        return str(made.exchange(exchange)[0].request["path"])
+
+    route = "/devices/{hostname}"
+    assert path_of("/devices/officeprinter") == "/host-01/host-02"
+    assert path_of("/devices/officeprinter", route) == "/devices/host-02"
+    assert path_of("/devices/devices", route) == "/devices/host-01"
+    assert path_of("/devices/new-one", route) == "/devices/host-05"  # learned from the route
+    assert path_of("/x/a/b", route) == "/x/host-04"  # a name with a slash
+    assert path_of("/;stok=abc/{x}", "/;stok={stok}/{{x}}") == "/;stok=REDACTED/{x}"
+    secret = f"/devices/{PHRASE.replace('/', '%2F')}"
+    assert "staple" not in path_of(f"/devices/{PHRASE}", route)
+    assert "staple" not in path_of(secret, route)
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (
+            "wireless.x.key='first\nremaining-secret'\n{\"up\":true}",
+            "wireless.x.key='REDACTED'\n{\"up\":true}",
+        ),
+        (
+            '{"up":true}\nwireless.x.key=\'first\n{"remaining-secret":1}\nmore\' x=1\n[1]\n',
+            "{\"up\":true}\nwireless.x.key='REDACTED' x=1\n[1]\n",
+        ),
+        ("[1]\nwireless.x.key='first\n{}\nremaining-secret", "[1]\nwireless.x.key=REDACTED"),
+        (
+            '{"key":"first"}\na.name=\'My\nremaining-secret\'\n\n{"mac":1}',
+            '{"key":"REDACTED"}\na.name=\'host-01\'\n\n{"mac":1}',
+        ),
+        ("note\n{}\nmulti\n[2]\nline", "note\n{}\nREDACTED\nline"),
+    ],
+)
+async def test_json_beside_a_quoted_value_of_several_lines(
+    recorder: FixtureRecorder, output: str, expected: str
+) -> None:
+    recorder.redactor.register("router/other", "multi\n[2]")
+
+    async def device(command: str, params: Mapping[str, str]) -> SshResult:
+        return SshResult(0, output)
+
+    await recording_ssh(device, recorder)("show", {})
+    (path,) = recorder.save()
+    assert json.loads(path.read_text())["response"]["stdout"] == expected
+    assert "remaining" not in path.read_text() and "first" not in path.read_text()
+
+
+def test_mixed_output_takes_linear_time(redactor: Redactor) -> None:
+    text = "a.b='x' c=\"y\" name='z'\n{\"up\":1}\n" * 8000
+    start = time.perf_counter()
+    assert sanitizer(redactor).text(text).count('{"up":1}') == 8000
+    assert time.perf_counter() - start < 5
+
+
+async def test_protocol_names_with_a_hyphen_survive(recorder: FixtureRecorder) -> None:
+    recorder.sanitizer = sanitizer(
+        recorder.redactor, layout=Layout(fields=frozenset({"device-status"}))
+    )
+    named = [{"hostname": name} for name in ("content-type", "device-status", "x-model")]
+    answers = {"/list": named, "/state": {"device-status": "device-status"}}
+    await record_http(recorder, answers, {"X-Model": "x-model"})
+    transport = ReplayTransport(load_scenario(recorder.folder))
+    async with httpx.AsyncClient(transport=transport, base_url="http://10.77.0.1") as client:
+        answer = await client.get("/state")
+    assert answer.headers["content-type"] == "application/json"
+    assert answer.headers["x-model"] == "host-03"
+    assert answer.json() == {"device-status": "host-02"}
+
+
+@pytest.mark.parametrize("name", ["device-status", "officeprinter", "kens-tv.lan"])
+async def test_a_key_that_could_be_a_device_is_refused_until_it_is_declared(
+    recorder: FixtureRecorder, name: str
+) -> None:
+    answers = {"/state": {name: {"up": 1}}, "/list": [{"hostname": name}]}
+    with pytest.raises(FixtureError, match="LAYOUT") as caught:
+        await record_http(recorder, answers)
+    assert name not in str(caught.value)
+    assert not recorder.folder.exists()
+
+    layout = Layout(("/state",), maps_by_name=frozenset({"/state"}))
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=layout)
+    recorder.exchanges.clear()
+    files = await record_http(recorder, answers)
+    assert json.loads(files[0].read_text())["response"]["json"] == {"host-01": {"up": 1}}
 
 
 async def test_a_form_in_an_answer_is_replayed(recorder: FixtureRecorder) -> None:
@@ -777,3 +905,37 @@ def test_the_command_logs_without_a_traceback_or_a_secret(
     shown = capsys.readouterr().err
     assert "failed" in shown and "RuntimeError" in shown
     assert PHRASE not in shown and "Traceback" not in shown
+
+
+def test_no_other_handler_gets_a_record_of_the_command(
+    tools: dict[str, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    names = ("homesentinel", "homesentinel.x", "library.x")
+
+    async def record(*arguments: Any, redactor: Redactor, **more: Any) -> list[Path]:
+        redactor.register("deco/password", PHRASE)
+        for name in names:
+            logging.getLogger(name).error("failed %s", PHRASE, exc_info=ValueError(PHRASE))
+        return []
+
+    monkeypatch.setattr(tools["record"], "record", record)
+    monkeypatch.setattr(tools["record"], "refusal", lambda *_: None)
+    raw = io.StringIO()
+    loggers = [logging.getLogger(), *map(logging.getLogger, names)]
+    for logger in loggers:
+        monkeypatch.setattr(logger, "handlers", [*logger.handlers, logging.StreamHandler(raw)])
+        monkeypatch.setattr(logger, "propagate", False)
+        monkeypatch.setattr(logger, "level", logging.CRITICAL)
+
+    def state() -> list[object]:
+        return [(item.handlers[:], item.level, item.propagate) for item in loggers]
+
+    before = state()
+    assert tools["record"].main(["deco", "--scenario", "probe"]) == 0
+    shown = capsys.readouterr().err
+    assert shown.count("failed") == len(names)
+    assert PHRASE not in shown and "Traceback" not in shown
+    assert raw.getvalue() == ""
+    assert state() == before

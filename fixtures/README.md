@@ -29,7 +29,7 @@ A body is one of `json`, `form` (names and values) or `text`, and is absent when
 
 Two more keys of `meta` are optional:
 
-- `macs`: the pseudonyms of the MAC addresses in this file. A pseudonym keeps the vendor part of the real address, so the secret scanner cannot tell the two apart. The recorder lists the ones it made, and the scanner reports every other address. The list counts only in a complete recorded exchange at the place described above, not in any other JSON file and not in a synthesized one.
+- `macs`: the pseudonyms of the MAC addresses in this file. A pseudonym keeps the vendor part of the real address, so the secret scanner cannot tell the two apart. The recorder lists the ones it made, and the scanner reports every other address. The list counts only in a complete recorded exchange, with the keys and types of the table above, at the place described above, not in any other JSON file and not in a synthesized one.
 - `synthesized`: `true` when the file was written by hand or derived, and not recorded. Such a file proves nothing about a real device. Use invented addresses in it, such as `02:00:00:00:00:01`.
 
 Golden sets of the detectors (`insights/`) and the inputs of the migration tests (`v1/`) have their own formats.
@@ -45,6 +45,18 @@ Golden sets of the detectors (`insights/`) and the inputs of the migration tests
 | names of devices, networks and accounts, cell identities | `host-01`, `ssid-1`, `user-1` or `user@example.invalid`, `cell-1`; a number stays a number |
 
 A value has one replacement within a recording. The numbers of placeholders can differ between two recordings.
+
+A device can be called like a word of the protocol. Its name is replaced everywhere, also in paths and file names, except where the adapter module declares the word in `LAYOUT`:
+
+```python
+LAYOUT = Layout(
+    routes=("/devices/{hostname}",),  # `devices` stays, the other part is a host name
+    fields=frozenset({"device-status"}),  # a field in JSON, a form or a query
+    maps_by_name=frozenset({"neighbors"}),  # an object with names of devices as its keys
+)
+```
+
+A command or a route in `maps_by_name` says that the whole answer is such an object. The names of headers and of command parameters always stay. If any other key is also the name of a device, nothing is saved until `LAYOUT` says what the key is.
 
 ## Recording
 

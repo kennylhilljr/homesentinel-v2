@@ -10,7 +10,7 @@ import ipaddress
 import json
 import re
 from base64 import b64decode, b64encode
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -88,6 +88,8 @@ _PUBLIC_PARENTS = frozenset({"server", "interface"})
 # Under these an object is a map from the name of a device to what is known about it, if every value
 # in it is an object.
 _MAPS_BY_NAME = frozenset({"clients", "devices", "hosts", "leases", "stations"})
+# A key with one of these names is a field, even if a device has the same name.
+_KNOWN_FIELDS = _KINDS.keys() | _MAPS_BY_NAME | {"mac", "macaddr", "bssid", "ssid"}
 _NOT_A_NAME = frozenset({"", "*", "-", "unknown", "none", "null", "root", "admin"})
 _PLACEHOLDER = re.compile(r"(?:host|ssid|user|id|cell|pci|arfcn|section)[-_][0-9]{1,5}|REDACTED")
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]++(?:@|%40)(?:[\w-]++\.)+[A-Za-z]{2,}")
@@ -126,7 +128,6 @@ _LINE = re.compile(r"[^\n]*")
 _UNTIL_NEXT_NAME = re.compile(r"(?:(?![ \t&;,][\w.@\[\]-]++=)[^\n])*")
 _UCI_KEY = re.compile(r"^(?:dhcp|wireless|network|system)\.[\w.@\[\]-]+(?==)", re.MULTILINE)
 _FIELD_END = re.compile(r"""["']?[ \t]*[=:]""")
-_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 # An address without separators is known only by the name before it.
 _NAMED_MAC = re.compile(
     r"""(?:mac|bssid|hwaddr|lladdr)[\w-]{0,30}["']?\s{0,3}[:= ]\s{0,3}[\["']{0,4}"""
@@ -146,6 +147,30 @@ def pseudonym(mac: str) -> str:
     return mac[:9] + digest[:3].hex(":")
 
 
+@dataclass(frozen=True)
+class Layout:
+    """What is fixed in the protocol of a device. An adapter module offers it as ``LAYOUT``.
+
+    A device can be called like a part of a path or like a field. Its name is replaced wherever it
+    stands, except where this says that the word belongs to the protocol.
+
+    ``routes`` are paths such as ``/devices/{hostname}``. Their fixed parts stay, and a part in
+    braces is sanitized like a field of that name. The first route that matches counts.
+    ``fields`` are names of fields in JSON, forms and queries.
+    ``maps_by_name`` are the fields whose object has names of devices as its keys. A command or a
+    route in it says that of the whole answer.
+    """
+
+    routes: Sequence[str] = ()
+    fields: frozenset[str] = frozenset()
+    maps_by_name: frozenset[str] = frozenset()
+
+
+def _route_pattern(route: str) -> re.Pattern[str]:
+    parts = re.split(r"\{\w+\}", route)
+    return re.compile("([^/]+)".join(re.escape(part) for part in parts))
+
+
 class Sanitizer:
     """Applies steps 1 to 5 of spec 4.6. One object serves one recording.
 
@@ -161,6 +186,7 @@ class Sanitizer:
         subnet: str,
         gateway: str,
         fixture_subnet: str,
+        layout: Layout = Layout(),
     ) -> None:
         self._redactor = redactor
         self._integration = integration
@@ -170,6 +196,9 @@ class Sanitizer:
             raise ValueError("the fixture subnet must be a /24 network")
         self._denied = _DENIED | _DENIED_FOR.get(integration, frozenset())
         self._opaque = _OPAQUE_FOR.get(integration, frozenset())
+        self._layout = layout
+        self._routes = [(route, _route_pattern(route)) for route in layout.routes]
+        self._whole_is_map = False  # the answer of the current exchange has names as its keys
         self._macs: set[str] = set()  # pseudonyms in the current exchange
         self._known_macs: set[str] = set()  # real ones, as bare digits
         self._placeholders: dict[tuple[str, str], int] = {}
@@ -188,6 +217,8 @@ class Sanitizer:
     def exchange(self, exchange: Exchange) -> tuple[Exchange, list[str]]:
         """Return a sanitized copy, and the MAC pseudonyms in it."""
         self._macs = set()
+        what = exchange.request.get("command") or self._route(exchange.request.get("path", ""))
+        self._whole_is_map = what in self._layout.maps_by_name
         request = {key: self._part(key, item) for key, item in exchange.request.items()}
         response = {key: self._part(key, item) for key, item in exchange.response.items()}
         return Exchange(exchange.operation, request, response), sorted(self._macs)
@@ -200,26 +231,64 @@ class Sanitizer:
             return value
         if name == "path":
             return self._path(value)
-        if name in ("headers", "query", "form", "params"):
+        if name in ("headers", "params"):
             return self._mapping(value, name, fields=True)
+        if name in ("query", "form"):
+            return self._mapping(value, name)
+        if self._whole_is_map and name in ("json", "stdout"):
+            parsed = (value,) if name == "json" else _json_container(value)
+            if parsed and isinstance(parsed[0], Mapping):
+                clean = self._mapping(parsed[0], name, by_name=True)
+                return clean if name == "json" else _compact(clean)
         return self._value(value, name)
 
-    def text(self, text: str, *, fields: bool = False) -> str:
-        """Sanitize text that has no name, such as the output of a command.
-
-        With ``fields`` the text can be a word of the protocol, as in ``_plain``.
-        """
+    def text(self, text: str) -> str:
+        """Sanitize text that has no name, such as the output of a command."""
         if parsed := _json_container(text):
             return _compact(self._value(parsed[0], ""))
-        if "\n" in text and any(line.startswith(("{", "[")) for line in text.split("\n")):
-            return "\n".join(self.text(line) for line in text.split("\n"))
+        lines = text.split("\n")
+        if len(lines) == 1 or not any(line.lstrip().startswith(("{", "[")) for line in lines):
+            return self._unstructured(text)
+        whole = self._redacted(text)
+        if whole != "\n".join(map(self._redacted, lines)):  # a registered value has several lines
+            text = whole
+        return "\n".join(
+            _compact(self._value(parsed[0], "")) if parsed else self._unstructured(chunk)
+            for chunk, parsed in self._chunks(text)
+        )
+
+    def _chunks(self, text: str) -> Iterator[tuple[str, tuple[Any] | None]]:
+        """Split text into lines of JSON, each with its data, and what stands between them.
+
+        A quoted value can have several lines. It is never split, even if one of them is JSON.
+        """
+        start = position = 0
+        while position <= len(text):
+            end = _end(_LINE, text, position)
+            if parsed := _json_container(text[position:end]):
+                if start < position:
+                    yield text[start : position - 1], None
+                yield text[position:end], parsed
+                start = position = end + 1
+                continue
+            while match := _ASSIGNMENT.search(text, position, end):
+                position = match.end()
+                denied, kind = self._meaning(match)
+                if denied or kind is not None:
+                    _, position = self._assigned(text, position, match["separator"], denied, kind)
+                    end = max(end, _end(_LINE, text, position))
+            position = end + 1
+        if start <= len(text):
+            yield text[start:], None
+
+    def _unstructured(self, text: str) -> str:
         text = self._redacted(text)  # step 1, and the names that the redactor knows
         text = _LEASE.sub(self._lease, text)
         text = _LEASE_SERVER.sub(f"duid {REDACTED}", text)
         text = _SECTION.sub(self._section, text)
         for match in _NAMED_MAC.finditer(text):
             self._know_macs(match[1])
-        return self._plain(self._assignments(text), fields=fields)
+        return self._plain(self._assignments(text))
 
     # Data with names.
 
@@ -243,15 +312,18 @@ class Sanitizer:
         return value if clean == value else REDACTED
 
     def _mapping(
-        self, value: Mapping[Any, Any], name: str, *, fields: bool = False
+        self, value: Mapping[Any, Any], name: str, *, fields: bool = False, by_name: bool = False
     ) -> dict[str, Any]:
-        """Sanitize an object. With ``fields`` its keys are certainly names of fields."""
+        """Sanitize an object.
+
+        With ``fields`` its keys are certainly names of fields, with ``by_name`` names of devices.
+        """
         clean: dict[str, Any] = {}
-        by_name = not fields and self._is_map_by_name(value, name)
+        by_name = by_name or (not fields and self._is_map_by_name(value, name))
         for key, item in value.items():
             self._know_macs(str(key))
             new = self._name("host", str(key)) if by_name else None
-            new = new or self._plain(self._redacted(str(key)), fields=True)
+            new = new or self._key(str(key), known=fields or by_name)
             if new in clean:
                 raise FixtureError("two names became the same one")
             # Whatever stands under a denied name goes, whatever its shape.
@@ -261,16 +333,30 @@ class Sanitizer:
                 clean[new] = self._value(item, str(key), name)
         return clean
 
-    def _is_map_by_name(self, value: Mapping[Any, Any], name: str) -> bool:
-        """Tell whether the keys are names of devices, and not of fields.
+    def _key(self, key: str, *, known: bool) -> str:
+        """Sanitize the name of a field. With ``known`` it is certainly no name of a device."""
+        key = self._redacted(key)
+        known = (
+            known
+            or key in self._layout.fields | self._layout.maps_by_name
+            or _simple(key) in _KNOWN_FIELDS | self._denied
+            or _is_address(key)
+        )
+        if not known and self._without_names(key) != key:
+            # Nothing here tells a field from a device. A guess would publish the name of a
+            # device, or change the format so that no replay works.
+            raise FixtureError(
+                "a key in the data is also the name of a device; the LAYOUT of the adapter must"
+                " say in fields or in maps_by_name what it is"
+            )
+        return self._shapes(key)
 
-        A key that was seen as a name is no proof, because a device can be called ``path``. One
-        that could not be the name of a field is.
-        """
-        if not value or not all(isinstance(item, Mapping) for item in value.values()):
-            return False
-        return _simple(name) in _MAPS_BY_NAME or any(
-            str(key) in self._names and not _IDENTIFIER.fullmatch(str(key)) for key in value
+    def _is_map_by_name(self, value: Mapping[Any, Any], name: str) -> bool:
+        """Tell whether the keys are names of devices, and not of fields."""
+        if name in self._layout.maps_by_name:
+            return True
+        return _simple(name) in _MAPS_BY_NAME and all(
+            isinstance(item, Mapping) for item in value.values()
         )
 
     def _is_denied(self, name: str) -> bool:
@@ -351,12 +437,29 @@ class Sanitizer:
     def _redacted(self, text: str) -> str:
         return _MARKER.sub(REDACTED, str(self._redactor.fixture(text)))
 
+    def _route(self, path: str) -> str:
+        """Return the declared route of a path, or the path."""
+        return next((route for route, shape in self._routes if shape.fullmatch(path)), path)
+
     def _path(self, path: str) -> str:
-        """Sanitize a path. Its parts go one by one, or a ``;stok=`` would take all that follow."""
+        """Sanitize a path. Only a declared route tells which of its parts are fixed."""
+        for route, shape in self._routes:
+            if match := shape.fullmatch(path):
+                parts = re.split(r"\{(\w+)\}", route)  # every second one is a name
+                parts[1::2] = [
+                    str(self._value(value, name))
+                    for name, value in zip(parts[1::2], match.groups(), strict=True)
+                ]
+                clean = "".join(parts)
+                if _ACCOUNT_MARKER not in str(self._redactor.fixture(clean)):
+                    return clean
+                break
         whole = str(self._redactor.fixture(path))
         if _ACCOUNT_MARKER in whole:
-            return self._plain(_MARKER.sub(REDACTED, whole), fields=True)
-        return "/".join(self.text(part, fields=True) for part in path.split("/"))
+            return self._plain(_MARKER.sub(REDACTED, whole))
+        path = self._without_names(path, [name for name in self._names if "/" in name])
+        # The parts go one by one, or a ``;stok=`` would take all that follow.
+        return "/".join(self.text(part) for part in path.split("/"))
 
     def _lease(self, match: re.Match[str]) -> str:
         if not _is_address(match["ip"]):
@@ -384,13 +487,9 @@ class Sanitizer:
         while match := _ASSIGNMENT.search(text, position):
             pieces.append(text[position : match.end()])
             position = match.end()
-            name = re.split(r"[.\]]", match["name"])[-1]
-            kind = self._kind(name)
-            denied = self._is_denied(name) or (kind != "ssid" and is_secret_name(match["name"]))
+            denied, kind = self._meaning(match)
             if denied or kind is not None:
-                value, position = self._assigned(
-                    text, position, match["separator"] or "", denied, kind
-                )
+                value, position = self._assigned(text, position, match["separator"], denied, kind)
                 pieces.append(value)
                 continue
             word = _QUOTED_WORD.match(text, position)
@@ -399,8 +498,15 @@ class Sanitizer:
                 position = word.end()
         return "".join([*pieces, text[position:]])
 
+    def _meaning(self, assignment: re.Match[str]) -> tuple[bool, str | None]:
+        """Tell whether the name is denied, and which kind of value it has."""
+        name = re.split(r"[.\]]", assignment["name"])[-1]
+        kind = self._kind(name)
+        denied = self._is_denied(name) or (kind != "ssid" and is_secret_name(assignment["name"]))
+        return denied, kind
+
     def _assigned(
-        self, text: str, position: int, separator: str, denied: bool, kind: str | None
+        self, text: str, position: int, separator: str | None, denied: bool, kind: str | None
     ) -> tuple[str, int]:
         """Return the new value that begins here, and where the old one ends."""
 
@@ -436,27 +542,29 @@ class Sanitizer:
             name in text and name not in word for name in self._names
         )
 
-    def _plain(self, text: str, *, fields: bool = False) -> str:
-        """Replace what is recognized by its shape, and every name that was seen before.
+    def _plain(self, text: str) -> str:
+        """Replace what is recognized by its shape, and every name that was seen before."""
+        return self._shapes(self._without_names(_EMAIL.sub(_FAKE_EMAIL, text)))
 
-        With ``fields`` the text can be a word of the protocol, such as a key or a part of a path.
-        A device can have the same name, so only names that no field could have are replaced.
-        """
+    def _without_names(self, text: str, names: Sequence[str] | None = None) -> str:
+        """Replace these names, or all that were seen before."""
+        names = [name for name in (self._names if names is None else names) if name in text]
+        if not names:
+            return text
+        names.sort(key=len, reverse=True)
+        pattern = "|".join(re.escape(name) for name in names)
+        keys = [match.span() for match in _UCI_KEY.finditer(text)]
+
+        def named(match: re.Match[str]) -> str:
+            in_key = any(start <= match.start() < end for start, end in keys)
+            is_key = _simple(match[0]) in _KINDS and _FIELD_END.match(text, match.end())
+            return match[0] if in_key or is_key else self._names[match[0]]
+
+        return re.sub(rf"(?<![\w-])(?:{pattern})(?![\w-])", named, text)
+
+    def _shapes(self, text: str) -> str:
+        """Replace what is recognized by its shape."""
         text = _EMAIL.sub(_FAKE_EMAIL, text)
-        names = [name for name in self._names if name in text]
-        if fields:
-            names = [name for name in names if not _IDENTIFIER.fullmatch(name)]
-        if names:
-            names.sort(key=len, reverse=True)
-            pattern = "|".join(re.escape(name) for name in names)
-            keys = [match.span() for match in _UCI_KEY.finditer(text)]
-
-            def named(match: re.Match[str]) -> str:
-                in_key = any(start <= match.start() < end for start, end in keys)
-                is_key = _simple(match[0]) in _KINDS and _FIELD_END.match(text, match.end())
-                return match[0] if in_key or is_key else self._names[match[0]]
-
-            text = re.sub(rf"(?<![\w-])(?:{pattern})(?![\w-])", named, text)
         text = _IPV6.sub(self._ipv6, text)
         text = _IPV4.sub(self._ipv4, text)
         text = _OCTETS.sub(self._octets, text)

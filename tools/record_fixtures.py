@@ -8,7 +8,8 @@ be stopped meanwhile. Nothing is written to `fixtures/` before all of it is sani
 
 The scenario `probe` runs the probe of the adapter. The module of an adapter adds its own in
 `RECORDINGS`, a mapping from the name of a scenario to a `Recording`. One that changes a device is
-of the kind `write`, and is refused in shadow mode.
+of the kind `write`, and is refused in shadow mode. A `LAYOUT` in the module tells the sanitizer
+which parts of a path and which keys belong to the protocol, and where names of devices are keys.
 """
 
 import argparse
@@ -16,8 +17,8 @@ import asyncio
 import logging
 import os
 import sys
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from homesentinel.adapters.base import AdapterError
 from homesentinel.adapters.fixtures import (
     FixtureError,
     FixtureRecorder,
+    Layout,
     Recording,
     RecordingTransport,
     Sanitizer,
@@ -78,6 +80,13 @@ def _scenario(entry: AdapterEntry, name: str) -> Recording:
     return recording
 
 
+def _layout(entry: AdapterEntry) -> Layout:
+    layout = getattr(import_module(f"{entry.module}.adapter"), "LAYOUT", Layout())
+    if not isinstance(layout, Layout):
+        raise RecordingError(f"the LAYOUT of {entry.name} is not a Layout")
+    return layout
+
+
 async def record(
     integration: str,
     scenario: str,
@@ -94,7 +103,7 @@ async def record(
     entry = next((entry for entry in entries if entry.name == integration), None)
     if entry is None:
         raise RecordingError("the registry has no such integration")
-    recording = _scenario(entry, scenario)
+    recording, layout = _scenario(entry, scenario), _layout(entry)
     home = hs_home(environ)
     database = home / "data" / "homesentinel.db"
     if not database.is_file():
@@ -126,6 +135,7 @@ async def record(
                 subnet=settings.site.subnet,
                 gateway=settings.router.host,
                 fixture_subnet=FIXTURE_SUBNET,
+                layout=layout,
             ),
             redactor=redactor,
             scan=scan_recording,
@@ -167,6 +177,34 @@ async def record(
         lock.release()
 
 
+@contextmanager
+def _redacted_logs(redactor: Redactor) -> Iterator[None]:
+    """Make one redacting handler the only one of the process, and put the others back at the end.
+
+    The filter gives a clean copy to its own handler only. Any other handler, of the root or of a
+    logger below it, would get the record as it is.
+    """
+    root = logging.getLogger()
+    known = [item for item in root.manager.loggerDict.values() if isinstance(item, logging.Logger)]
+    before = [(item, item.handlers[:], item.level, item.propagate) for item in (root, *known)]
+    handler = logging.StreamHandler()
+    handler.addFilter(RedactionFilter(redactor))
+    handler.setFormatter(JsonFormatter())
+    for logger in known:
+        logger.handlers[:] = []
+        logger.setLevel(logging.NOTSET)
+        logger.propagate = True
+    root.handlers[:] = [handler]
+    root.setLevel(logging.WARNING)
+    try:
+        yield
+    finally:
+        for logger, handlers, level, propagate in before:
+            logger.handlers[:] = handlers
+            logger.setLevel(level)
+            logger.propagate = propagate
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Record sanitized fixtures from a real device.")
     parser.add_argument("integration")
@@ -177,22 +215,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"record_fixtures: {reason}", file=sys.stderr)
         return 2
     redactor = Redactor()
-    # Without a handler, Python would print the records and their tracebacks as they are.
-    handler = logging.StreamHandler()
-    handler.addFilter(RedactionFilter(redactor))
-    handler.setFormatter(JsonFormatter())
-    logging.getLogger("homesentinel").addHandler(handler)
     try:
-        files = asyncio.run(
-            record(
-                arguments.integration,
-                arguments.scenario,
-                environ=os.environ,
-                redactor=redactor,
-                secrets=KeychainSecretStore(KEYCHAIN_SERVICE, on_read=redactor.register),
-                firmware=arguments.firmware,
+        with _redacted_logs(redactor):
+            files = asyncio.run(
+                record(
+                    arguments.integration,
+                    arguments.scenario,
+                    environ=os.environ,
+                    redactor=redactor,
+                    secrets=KeychainSecretStore(KEYCHAIN_SERVICE, on_read=redactor.register),
+                    firmware=arguments.firmware,
+                )
             )
-        )
     except (RecordingError, FixtureError, ConfigError, AdapterError) as error:
         print(f"record_fixtures: {error}", file=sys.stderr)
         return 1

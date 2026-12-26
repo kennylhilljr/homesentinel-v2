@@ -122,20 +122,73 @@ def _is_invented(bare: str) -> bool:
     )  # the last one covers the null and the broadcast address
 
 
+_META_TEXTS = ("integration", "operation", "recorded_at", "adapter_version")
+_BODIES = {"json", "form", "text"}
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _has_texts(value: Any) -> bool:
+    return isinstance(value, dict) and all(isinstance(item, str) for item in value.values())
+
+
+def _is_query(value: Any) -> bool:
+    """Tell whether each name has a list of texts, or the text that replaces a secret."""
+    return isinstance(value, dict) and all(
+        item == "REDACTED"
+        or (isinstance(item, list) and item and all(isinstance(part, str) for part in item))
+        for item in value.values()
+    )
+
+
+def _is_http_part(part: dict[str, Any], needed: set[str], optional: set[str]) -> bool:
+    """Check the keys, the headers and the body, which has at most one form."""
+    return (
+        needed <= part.keys() <= needed | optional | _BODIES
+        and _has_texts(part["headers"])
+        and len(part.keys() & _BODIES) <= 1
+        and _has_texts(part.get("form", {}))
+        and isinstance(part.get("text", ""), str)
+    )
+
+
 def _is_exchange(data: Any) -> bool:
-    """Tell whether this is a recorded exchange in the format of ``fixtures/README.md``."""
+    """Tell whether this is a recorded exchange in the format of ``fixtures/README.md``.
+
+    It accepts nothing that ``load_scenario`` refuses. This file runs without the package, so the
+    rules stand here once more.
+    """
     if not isinstance(data, dict) or data.keys() != {"meta", "request", "response"}:
         return False
     meta, request, response = data["meta"], data["request"], data["response"]
     if not all(isinstance(part, dict) for part in (meta, request, response)):
         return False
-    names = ("integration", "operation", "recorded_at", "adapter_version")
-    if not all(isinstance(meta.get(name), str) for name in names) or meta.get("synthesized"):
+    if (
+        not meta.keys() <= {*_META_TEXTS, "firmware", "macs", "synthesized"}
+        or not all(isinstance(meta.get(name), str) and meta[name] for name in _META_TEXTS)
+        or not isinstance(meta.get("firmware"), str | None)
+        or meta.get("synthesized", False) is not False
+    ):
         return False
     if "command" in request:
-        return "params" in request and response.keys() == {"exit_status", "stdout", "stderr"}
-    return {"method", "path", "headers"} <= request.keys() and {"status", "headers"} <= (
-        response.keys()
+        return (
+            request.keys() == {"command", "params"}
+            and isinstance(request["command"], str)
+            and _has_texts(request["params"])
+            and response.keys() == {"exit_status", "stdout", "stderr"}
+            and _is_int(response["exit_status"])
+            and isinstance(response["stdout"], str)
+            and isinstance(response["stderr"], str)
+        )
+    return (
+        _is_http_part(request, {"method", "path", "headers"}, {"query"})
+        and isinstance(request["method"], str)
+        and isinstance(request["path"], str)
+        and _is_query(request.get("query", {}))
+        and _is_http_part(response, {"status", "headers"}, set())
+        and _is_int(response["status"])
     )
 
 

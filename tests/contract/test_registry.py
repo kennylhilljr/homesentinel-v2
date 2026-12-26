@@ -1,8 +1,7 @@
 """The adapter registry (spec 3.2 step 10 and 4.6)."""
 
-import importlib.util
 import sys
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import closing
 from importlib import import_module
 from pathlib import Path
@@ -50,24 +49,39 @@ class TestPlanted(AdapterContract):
 # The suite over the registry.
 
 
-def has_contract_tests(path: Path) -> bool:
-    """Tell whether pytest would collect the shared cases from this module, with a case."""
-    spec = importlib.util.spec_from_file_location(f"registry_check_{path.stem}", path)
-    if not path.is_file() or spec is None or spec.loader is None:
+SHARED = {name for name in dir(AdapterContract) if name.startswith("test_")}
+
+
+def has_contract_tests(path: Path, session: pytest.Session) -> bool:
+    """Tell whether pytest itself collects all shared cases from this module, and runs them."""
+    if not path.is_file():
         return False
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return any(
-        isinstance(item, type)
-        and issubclass(item, AdapterContract)
-        and name.startswith("Test")
-        and "__init__" not in vars(item)
-        and (hasattr(item, "case") or hasattr(module, "case"))
-        for name, item in vars(module).items()
-    )
+
+    def functions(node: pytest.Collector) -> Iterator[pytest.Function]:
+        for child in node.collect():
+            if isinstance(child, pytest.Collector):
+                yield from functions(child)
+            elif isinstance(child, pytest.Function):
+                yield child
+
+    found: dict[type, set[str]] = {}
+    try:
+        for item in functions(pytest.Module.from_parent(session, path=path)):
+            if (
+                item.cls is not None
+                and issubclass(item.cls, AdapterContract)
+                and "case" in item._fixtureinfo.name2fixturedefs
+                and not any(item.get_closest_marker(name) for name in ("skip", "skipif", "xfail"))
+            ):
+                found.setdefault(item.cls, set()).add(item.originalname)
+    except (Exception, pytest.skip.Exception):  # the suite itself reports a broken module
+        return False
+    return any(names >= SHARED for names in found.values())
 
 
-def registry_problems(entries: Sequence[AdapterEntry], root: Path = ROOT) -> list[str]:
+def registry_problems(
+    entries: Sequence[AdapterEntry], session: pytest.Session, root: Path = ROOT
+) -> list[str]:
     """Return what each registered adapter lacks for the contract suite."""
     problems = []
     for entry in entries:
@@ -88,14 +102,14 @@ def registry_problems(entries: Sequence[AdapterEntry], root: Path = ROOT) -> lis
         except (OSError, FixtureError):
             problems.append(f"{entry.name}: no usable fixtures")
         # That module runs the shared cases against the adapter and its fake.
-        if not has_contract_tests(root / "tests/contract" / f"test_{entry.name}.py"):
+        if not has_contract_tests(root / "tests/contract" / f"test_{entry.name}.py", session):
             problems.append(f"{entry.name}: no contract tests")
     return problems
 
 
 @pytest.mark.at("AT-PLAT-60")
-def test_at_plat_60_every_registered_adapter_is_covered() -> None:
-    assert registry_problems(ADAPTERS) == []
+def test_at_plat_60_every_registered_adapter_is_covered(request: pytest.FixtureRequest) -> None:
+    assert registry_problems(ADAPTERS, request.session) == []
 
 
 def test_entries_are_consistent() -> None:
@@ -147,21 +161,22 @@ def plant(monkeypatch: pytest.MonkeyPatch) -> Plant:
 
 @pytest.mark.at("AT-PLAT-60")
 def test_at_plat_60_an_adapter_without_a_fake_or_fixtures_fails(
-    plant: Plant, tmp_path: Path
+    plant: Plant, tmp_path: Path, request: pytest.FixtureRequest
 ) -> None:
+    session = request.session
     contract = tmp_path / "tests/contract/test_deco.py"
     contract.parent.mkdir(parents=True)
     contract.write_text(CONTRACT)
     scenario = tmp_path / "fixtures/deco/basic"
 
     without_fake = plant("deco", "adapter")
-    assert registry_problems([without_fake], tmp_path) == [
+    assert registry_problems([without_fake], session, tmp_path) == [
         "deco: no fake",
         "deco: no usable fixtures",
     ]
     entry = plant("deco", "adapter", "fake")
     scenario.mkdir(parents=True)
-    assert registry_problems([entry], tmp_path) == ["deco: no usable fixtures"]
+    assert registry_problems([entry], session, tmp_path) == ["deco: no usable fixtures"]
     unusable = [
         "{}",
         META + '"request": {}, "response": {}}',
@@ -172,22 +187,46 @@ def test_at_plat_60_an_adapter_without_a_fake_or_fixtures_fails(
     ]
     for text in unusable:
         (scenario / "001-x.json").write_text(text)
-        assert registry_problems([entry], tmp_path) == ["deco: no usable fixtures"], text
+        assert registry_problems([entry], session, tmp_path) == ["deco: no usable fixtures"], text
     for text in (SSH, HTTP):
         (scenario / "001-x.json").write_text(text)
-        assert registry_problems([entry], tmp_path) == []
+        assert registry_problems([entry], session, tmp_path) == []
 
-    without_cases = [
-        "# class TestDeco(AdapterContract)",
-        CONTRACT.replace("class TestPlanted", "class Planted"),
-        CONTRACT.replace("def case", "def other"),
-        "from tests.contract.contract_suite import AdapterContract",
-    ]
-    for text in without_cases:
-        contract.write_text(text)
-        assert registry_problems([entry], tmp_path) == ["deco: no contract tests"], text
     contract.unlink()
-    assert registry_problems([entry], tmp_path) == ["deco: no contract tests"]
+    assert registry_problems([entry], session, tmp_path) == ["deco: no contract tests"]
+
+
+HEAD = "class TestPlanted(AdapterContract):\n"
+
+
+@pytest.mark.at("AT-PLAT-60")
+@pytest.mark.parametrize(
+    ("text", "counts"),
+    [
+        (CONTRACT, True),
+        (CONTRACT.replace("    @pytest", "@pytest").replace("    def case(self)", "def case()")
+         .replace(HEAD, "") + HEAD + "    pass", True),
+        ("# class TestDeco(AdapterContract)", False),
+        (CONTRACT.replace("class TestPlanted", "class Planted"), False),
+        (CONTRACT.replace("def case", "def other"), False),
+        ("from tests.contract.contract_suite import AdapterContract", False),
+        (CONTRACT.replace(HEAD, HEAD + "    __test__ = False\n"), False),
+        (CONTRACT + "\n__test__ = False", False),
+        (CONTRACT.replace(HEAD, HEAD + "    def __init__(self): ...\n"), False),
+        (CONTRACT.replace(HEAD, HEAD + f"    {min(SHARED)} = None\n"), False),
+        (CONTRACT + "\npytestmark = pytest.mark.skip", False),
+        (CONTRACT + "\npytest.skip('no', allow_module_level=True)", False),
+        (CONTRACT.replace("fixture", "fixture(params=[])"), False),
+        (CONTRACT + "\nraise ValueError", False),
+    ],
+)  # fmt: skip
+@pytest.mark.filterwarnings("ignore::pytest.PytestCollectionWarning")
+def test_at_plat_60_only_collected_cases_count(
+    tmp_path: Path, request: pytest.FixtureRequest, text: str, counts: bool
+) -> None:
+    path = tmp_path / "test_deco.py"  # a new folder each time, because pytest caches modules
+    path.write_text(text)
+    assert has_contract_tests(path, request.session) is counts
 
 
 # Building.

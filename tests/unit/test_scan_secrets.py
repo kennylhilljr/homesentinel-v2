@@ -12,6 +12,8 @@ from uuid import uuid4
 
 import pytest
 
+from homesentinel.adapters.fixtures import load_scenario
+
 ROOT = Path(__file__).parents[2]
 SCANNER = ROOT / "tools/scan_secrets.py"
 TOKEN = "ghp_" + "a1B2" * 9
@@ -132,6 +134,90 @@ def test_a_fixture_may_hold_the_macs_that_it_lists(scanner: ModuleType, tmp_path
     (tmp_path / ".git").mkdir()
     assert findings(good) == 0
     assert findings(good, tmp_path / "web/fixtures/router/basic/001-x.json") > 0
+
+
+def http(**changes: dict[str, object]) -> dict[str, dict[str, object]]:
+    request: dict[str, object] = {"method": "GET", "path": "/", "query": {"a": ["b"]}}
+    whole = exchange("") | {
+        "request": request | {"headers": {"a": "b"}, "form": {"a": "b"}},
+        "response": {"status": 200, "headers": {}, "json": {"at": REAL_MAC}},
+    }
+    return whole | {part: whole[part] | change for part, change in changes.items()}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"request": {"method": None}},
+        {"request": {"path": 1}},
+        {"request": {"query": ["a"]}},
+        {"request": {"query": {"a": "b"}}},
+        {"request": {"query": {"a": [1]}}},
+        {"request": {"headers": []}},
+        {"request": {"headers": {"a": 1}}},
+        {"request": {"form": {"a": 1}}},
+        {"request": {"text": "a second body"}},
+        {"request": {"more": 1}},
+        {"response": {"status": "200"}},
+        {"response": {"status": True}},
+        {"response": {"headers": None}},
+        {"response": {"text": "a second body"}},
+        {"response": {"more": 1}},
+        {"meta": {"operation": ""}},
+        {"meta": {"firmware": 1}},
+        {"meta": {"synthesized": 0}},
+        {"meta": {"more": 1}},
+    ],
+    ids=str,
+)
+def test_a_malformed_http_exchange_exempts_no_mac(
+    scanner: ModuleType, change: dict[str, dict[str, object]]
+) -> None:
+    assert scanner.exchange_macs(json.dumps(http()))
+    assert not scanner.exchange_macs(json.dumps(http(**change)))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"request": {"command": 1}},
+        {"request": {"params": []}},
+        {"request": {"params": {"a": 1}}},
+        {"request": {"more": 1}},
+        {"response": {"exit_status": "0"}},
+        {"response": {"exit_status": False}},
+        {"response": {"stdout": {}}},
+        {"response": {"stderr": None}},
+        {"response": {"more": 1}},
+    ],
+    ids=str,
+)
+def test_a_malformed_ssh_exchange_exempts_no_mac(
+    scanner: ModuleType, change: dict[str, dict[str, object]]
+) -> None:
+    good = exchange("")
+    assert scanner.exchange_macs(json.dumps(good))
+    bad = good | {part: good[part] | more for part, more in change.items()}
+    assert not scanner.exchange_macs(json.dumps(bad))
+
+
+def test_the_scanner_accepts_no_exchange_that_a_replay_refuses(
+    scanner: ModuleType, tmp_path: Path
+) -> None:
+    """Put a value of every type at every place, and leave every key out."""
+    accepted = 0
+    for whole in (exchange(""), http()):
+        for part, content in whole.items():
+            for key in content:
+                changes = [content | {key: value} for value in (None, 1, True, "x", [], {}, [1])]
+                changes.append({name: item for name, item in content.items() if name != key})
+                for changed in changes:
+                    text = json.dumps(whole | {part: changed})
+                    if scanner.exchange_macs(text):
+                        accepted += 1
+                        (tmp_path / "001-x.json").write_text(text)
+                        assert load_scenario(tmp_path)
+    assert accepted > 10
 
 
 @pytest.mark.parametrize("name", PLANTED)
