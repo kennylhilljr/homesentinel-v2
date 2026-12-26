@@ -370,8 +370,11 @@ class TransientError(AdapterError): ...     # timeouts, 5xx, connection reset; r
 class RateLimited(AdapterError): ...        # vendor said slow down; retryable with server hint
 class ProtocolError(AdapterError): ...      # response shape changed; not retryable
 class Unsupported(AdapterError): ...        # capability missing
-class BudgetExceeded(AdapterError): ...     # raised by the runner, never by an adapter
-class CircuitOpen(AdapterError): ...        # raised by the runner
+class SecretMissing(AdapterError): ...      # a needed secret is absent; not a vendor failure
+class CallRefused(AdapterError): ...        # raised by the runner, never by an adapter; never a failure
+class BudgetExceeded(CallRefused): ...
+class CircuitOpen(CallRefused): ...
+class BackoffActive(CallRefused): ...       # before next_attempt_at
 
 class Adapter(Protocol):
     name: ClassVar[str]
@@ -382,26 +385,26 @@ class Adapter(Protocol):
     async def capabilities(self) -> list[Capability]: ...
 ```
 
-`AdapterContext` gives an adapter: its typed settings section, `secret(field) -> str` (reads `<integration>/<field>` from the `SecretStore`, registering the value with the redactor), an `httpx.AsyncClient` built with the adapter's timeouts and the fixture transport when recording, and `ensure_login()`, which the adapter must call instead of calling `login()` directly.
+`AdapterContext` gives an adapter: its typed settings section, `async secret(field) -> str` (reads `<integration>/<field>` from the `SecretStore` in a worker thread, so that a slow Keychain blocks no other call, and registers the value with the redactor), an `httpx.AsyncClient` built with the adapter's timeouts and the fixture transport when recording, and `ensure_login()`, which the adapter must call instead of calling `login()` directly.
 
-Every adapter operation is invoked through `AdapterRunner.call(integration, op, fn, kind)` where `kind` is `read`, `write` or `login`. The runner, not the adapter, enforces budgets, the breaker, backoff, timeouts and health bookkeeping, and redacts every error before it is stored or logged.
+Every adapter operation is invoked through `AdapterRunner.call(integration, op, fn, kind)` where `kind` is `read`, `write` or `login`. The runner, not the adapter, enforces budgets, the breaker, backoff, timeouts and health bookkeeping, and redacts every error before it is stored or logged. An error code that is not registered in `ERROR_SUMMARIES` (`runtime/logging.py`) becomes `invalid_code`, because it could be a secret or upstream text. The adapter's `login` runs only as a login of the runner: the runner replaces the method on the adapter object by a guarded one that works once per attempt in the ledger, and any other call of it, wrapped or not, is refused without reaching the vendor.
 
 ### 4.2 Budgets
 
 | Budget | Window | Enforcement |
 |---|---|---|
-| Login budget `<integration>.login_budget_per_hour` | sliding 3600 s | Before every login the runner writes a row to `adapter_login_attempts` through the writer (write-ahead), then counts rows in the last hour. If the count would exceed the budget, the runner raises `BudgetExceeded` and does not call the vendor. Because the ledger is persisted, restarts and crash loops cannot exceed the budget. |
+| Login budget `<integration>.login_budget_per_hour` | sliding 3600 s | Before every login the runner, in one transaction of the writer, counts the rows of the last hour in `adapter_login_attempts` and adds one (write-ahead). If the count would exceed the budget, it adds no row, raises `BudgetExceeded` and does not call the vendor; a row for a refused login would use up the next hour without any login. Because the ledger is persisted, restarts and crash loops cannot exceed the budget. |
 | Request budget `<integration>.request_budget_per_hour` | sliding 3600 s, in memory | Counted per outbound request (HTTP request or SSH exec). Exceeding it raises `BudgetExceeded`; the job records `skipped_backoff`. |
 
 Defaults are in section 9. A budget of 0 disables that kind of call (for example `arp.login_budget_per_hour = 0`, because the ARP adapter never logs in).
 
 ### 4.3 Backoff
 
-After a retryable failure, the runner sets `next_attempt_at = now + delay` with full jitter:
+After a failure that counts (retryable or not), the runner sets `next_attempt_at = now + delay` with jitter, and never less than the minimum backoff (platform NFR-5.61):
 
-`delay = uniform(0, min(<integration>.backoff_max_s, <integration>.backoff_base_s * 2 ** (consecutive_failures - 1)))`
+`delay = max(min(<integration>.backoff_base_s, <integration>.backoff_max_s), uniform(0, min(<integration>.backoff_max_s, <integration>.backoff_base_s * 2 ** (consecutive_failures - 1))))`
 
-Defaults: base 5 s, max 900 s. `RateLimited` with a server hint uses `max(hint, delay)`. Calls before `next_attempt_at` are refused locally (`CircuitOpen` is not raised; the job records `skipped_backoff`). There is no retry loop inside a single call except a single retry after `SessionExpired`.
+Defaults: base 5 s, max 900 s. `RateLimited` with a server hint uses `max(hint, delay)`. Calls before `next_attempt_at` are refused locally (`BackoffActive`, not `CircuitOpen`; the job records `skipped_backoff`, as for every `CallRefused`). "Retry now" and the connection test may end a backoff early, but not before the minimum backoff after the last failure or the server hint, and they never pass the breaker or a budget. When calls overlap, a success that began before a failure does not end the backoff of that failure, and a later failure never shortens a wait. A late `RateLimited` extends the wait even after the breaker has moved, without changing the breaker or the counters; only a reset ends it. There is no retry loop inside a single call except a single retry after `SessionExpired`.
 
 ### 4.4 Circuit breaker
 
@@ -418,7 +421,7 @@ Defaults: base 5 s, max 900 s. `RateLimited` with a server hint uses `max(hint, 
 - Breaker state, counters and `open_until` are persisted in `integration_health` and restored at startup.
 - `SessionExpired` is not an authentication failure; it triggers at most one re-login (within the login budget) and one retry of the call.
 
-Health state is derived, in this order: `disabled` if not enabled; `auth_failed` if `locked` or a required secret is missing; `failing` if `open` or `half_open`; `degraded` if the last call failed or a capability the UI needs is unsupported; `ok` after a successful call; `unknown` before the first call.
+Health state is derived, in this order: `disabled` if not enabled; `auth_failed` if `locked` or a required secret is missing; `failing` if `open` or `half_open`; `degraded` if the last call failed or a capability the UI needs is unsupported; `ok` after a successful call; `unknown` before the first call. A missing required secret stays the reason until the secret is there: neither a reset nor a successful call that does not need it clears `secret_missing`.
 
 Reason codes. `integration_health.last_error_code` carries a stable reason next to the state. The PRDs name a health condition as "state X with reason Y" using these codes:
 
@@ -440,6 +443,8 @@ Every write operation returns `WriteResult`:
 - `verified`: the read-back shows the intended state.
 - `unverified`: the write call returned success but the read-back could not confirm it within the adapter's verify window, or the read-back is not possible on this firmware. The UI shows "not confirmed"; this is never reported as success.
 - `failed`: the write call failed, or the read-back shows a state that contradicts the intended one.
+
+For the health of the integration, `failed` counts as a failed call (reason: the `error_code` of the result, or `write_failed`), and `verified` and `unverified` count as successful calls, because the vendor answered. Like an error, the result leaves the runner without outside text: an `error_code` that is not registered becomes `invalid_code`, and `detail` becomes the summary of the code, or `null` when there is none.
 
 Per-action verify windows are in the action catalog (section 6.9).
 
