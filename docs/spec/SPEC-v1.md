@@ -238,7 +238,7 @@ Blocking work runs off the loop: SQLite reads in a thread pool (`anyio.to_thread
 
 | Step | Action | On failure |
 |---|---|---|
-| 0 | Crash-loop guard: read `run/crash-counter.json` (start times of starts that did not end in a clean shutdown) and append this start. If this is the fourth start within 600 s, that is, after three crashes in 10 minutes (platform FR-27.4), hold. | hold: write `run/startup-refused.json` (reason `crash_loop`), post a macOS notification, exit 0 so that launchd (`KeepAlive = {SuccessfulExit = false}`) does not restart it; `hs service start` clears the counter and the hold |
+| 0 | Crash-loop guard: read `run/crash-counter.json` (start times of starts that did not end in a clean shutdown) and append this start (a start while another instance holds the lock is not counted). If this is the fourth start within 600 s, that is, after three crashes in 10 minutes (platform FR-27.4), hold. | hold: write `run/startup-refused.json` (reason `crash_loop`), post a macOS notification, exit 0 so that launchd (`KeepAlive = {SuccessfulExit = false}`) does not restart it; the hold stays, also after the 600 s, until `hs service start` clears the counter and the hold |
 | 1 | Load and validate settings (section 9). `site.subnet` and `router.host` have no default and must be set. | exit 78 (`EX_CONFIG`), error to stderr. A missing required key is named, for example `site.subnet is not set; add it to $HS_HOME/settings.toml` (with the resolved path); if both are missing, one line each |
 | 2 | Set `umask 077`; create `HS_HOME` subdirectories; check modes (section 8.8). | exit 73 (`EX_CANTCREAT`) |
 | 3 | Acquire `run/homesentinel.lock` with `fcntl.flock(LOCK_EX \| LOCK_NB)`; write the PID into it. | exit 75 (`EX_TEMPFAIL`), log "another instance is running" |
@@ -258,6 +258,7 @@ Blocking work runs off the loop: SQLite reads in a thread pool (`anyio.to_thread
 - `db/writer.py` owns the only read-write `sqlite3.Connection`, in a dedicated thread. Callers submit a `WriteOp` (a function `(conn) -> WriteResult[T]`) and await its future.
 - Each `WriteOp` runs in its own `BEGIN IMMEDIATE` transaction. The function may emit domain events by appending them to the result; the writer inserts them into `events` inside the same transaction.
 - After `COMMIT`, the writer hands the committed events (now with integer ids) to the event bus, in id order. Events are never published for a rolled-back transaction.
+- The one exception to the transaction is the WAL checkpoint of the `db.checkpoint` job, which SQLite cannot run inside one; the writer thread runs it on its own (`Writer.checkpoint`).
 - Queue: `queue.Queue(maxsize=10000)`. A submit that would block longer than 5 s raises `WriterBusy` (API returns 503 `writer_busy`).
 - Budget: an op that runs longer than 250 ms is logged as `slow_write` with its name. Jobs compute first and submit batches of at most 500 rows per op.
 - PRAGMAs on the writer connection: `journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`, `busy_timeout=5000`, `wal_autocheckpoint=1000`, `temp_store=MEMORY`.
@@ -270,7 +271,7 @@ Read connections: a pool of 4 connections opened with the URI `file:<path>?mode=
 
 - Job kinds: `interval` (every N seconds, with up to 10 percent random jitter), `daily` (local time `HH:MM`), `weekly` (day and `HH:MM`) and `monthly` (day of month and `HH:MM`).
 - Single flight: a job never overlaps itself; a tick that falls while the previous run is still going is skipped, not queued.
-- Catch-up (platform FR-27.7): after sleep, a restart or any gap, an `interval` job runs once at its next tick (missed ticks are not replayed), and a `daily`, `weekly` or `monthly` job whose latest slot passed without a run (per `job_runs`) runs once on wake or start, not once per missed slot.
+- Catch-up (platform FR-27.7): after sleep, a restart or any gap, an `interval` job runs once at its next tick (missed ticks are not replayed), and a `daily`, `weekly` or `monthly` job whose latest slot passed without a run (per `job_runs`) runs once on wake or start, not once per missed slot. A run that the process did not let finish (cancelled at shutdown, or left `running` by a crash) is recorded as `failed`, raises no alert and does not count for this rule, so the job runs again.
 - Each run has a timeout (per job, below). A timed-out run is cancelled and recorded as `timeout`.
 - Every run is recorded in `job_runs` (status `ok`, `failed`, `timeout`, `skipped_mode`, `skipped_backoff`, `skipped_busy`, `skipped_paused`). A `failed` or `timeout` run of a `daily`, `weekly` or `monthly` job raises alert `job_failed`.
 - A job whose adapter is disabled, breaker-open or in backoff is recorded as `skipped_backoff` without calling the adapter.
