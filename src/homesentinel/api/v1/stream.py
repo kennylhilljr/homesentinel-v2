@@ -79,7 +79,7 @@ class _Stream:
             if self._beat_due():
                 yield _KEEPALIVE
             event = await self.subscriber.next(_TICK_S)
-            if event is not None and event.id > self._sent and not self.subscriber.cut:
+            if event is not None and event.id > self._sent:
                 yield _message(self._redactor, event)
 
     def _beat_due(self) -> bool:
@@ -111,8 +111,6 @@ class _Stream:
                 yield beat
             page = reading.result()
             for event in page:
-                if self.subscriber.cut:
-                    return
                 if self._beat_due():
                     yield _KEEPALIVE
                 self._sent = event.id
@@ -183,6 +181,9 @@ class EventStreamResponse(Response):
 
         async def write() -> None:
             async for chunk in stream.chunks():
+                # The one check that covers every chunk: each send before it may have waited.
+                if subscriber.cut:
+                    return
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
 
         tasks: list[asyncio.Task[object]] = []

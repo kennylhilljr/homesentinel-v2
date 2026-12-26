@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 import pytest
 
+from homesentinel.api.v1.stream import EventStreamResponse, _Stream
 from homesentinel.db.repos import events as repo
 from homesentinel.db.writer import CommittedEvent, PendingEvent, WriteResult
 from homesentinel.domain.events import EventBus, new_event
@@ -377,6 +378,53 @@ async def test_a_reload_of_the_tokens_stops_a_replay_in_progress(
             await emit(service, reason="after the revocation")
             with pytest.raises(EOFError):
                 await messages.block()
+
+
+async def test_a_revocation_during_the_send_of_a_replay_keepalive_stops_the_next_event(
+    tmp_path: Path,
+) -> None:
+    async with running_service(tmp_path) as service:
+        ids = await emit(service, 4)
+        context = service.context
+        assert context.bus is not None and context.reads is not None
+        stream = _Stream(
+            context.bus.subscribe(),
+            reads=context.reads,
+            redactor=context.redactor,
+            clock=service.clock,
+            last_id=ids[0],
+        )
+        sent: list[bytes] = []
+        suspended, unblock = asyncio.Event(), asyncio.Event()
+
+        async def receive() -> dict[str, Any]:
+            await asyncio.Event().wait()  # the client stays
+            raise AssertionError
+
+        async def send(message: Any) -> None:
+            body = message.get("body", b"")
+            if body:
+                sent.append(body)
+            if body.startswith(b"id: "):
+                service.clock.advance(15_000)  # so a keepalive is due before the next event
+            if body.startswith(b": keepalive"):
+                suspended.set()
+                await unblock.wait()
+
+        response = asyncio.ensure_future(
+            EventStreamResponse(context.bus, stream)({"type": "http"}, receive, send)
+        )
+        async with asyncio.timeout(5):
+            await suspended.wait()
+            # In one turn of the loop, so the writer runs before the response can cancel it.
+            unblock.set()
+            context.bus.revoke()
+            await response
+        assert [body.split(b"\n")[0] for body in sent] == [
+            b"retry: 5000",
+            f"id: {ids[1]}".encode(),
+            b": keepalive",
+        ]
 
 
 @pytest.mark.at("AT-EVT-15")
