@@ -1354,7 +1354,7 @@ Import note for the migration spec: v1 speed tests with cellular columns produce
 | 503 | `starting`, `stopping`, `writer_busy` |
 | 504 | `adapter_timeout` |
 
-Messages and details pass through the redactor. Stack traces never appear in responses.
+A wrong method on an existing path gets 404 `not_found`, like an unknown path. Messages and details pass through the redactor. Stack traces never appear in responses.
 
 ### 6.3 Pagination
 
@@ -1378,11 +1378,11 @@ Cursor based. Query: `limit` (default 50, max 500; `/devices` max 1000) and `cur
 Listener rules (the "proxy marker" is the listener a connection arrives on):
 
 - **Proxy listener** (ADR 0007). The Unix socket `$HS_HOME/run/proxy.sock` (mode 0600, in the 0700 `run/` directory) when `server.proxy_listener = "unix"`, the default; TCP `127.0.0.1:<server.proxy_port>` (8766) when it is `"tcp"`. `hs service install` probes whether the installed Tailscale accepts a Unix socket target and writes `"tcp"` when it does not. Only `tailscale serve` connects here: `tailscale serve --bg --https=443 unix:<socket path>` or `http://127.0.0.1:8766`.
-- **Peer verification** (`runtime/peer.py`), once per connection, before any header is read. For the Unix socket the server reads the peer PID with `getsockopt(LOCAL_PEERPID)`; for TCP it finds the process that owns the peer's source port on `127.0.0.1` (the macOS `proc_pidinfo` socket list, falling back to `lsof -nP -iTCP@127.0.0.1:<peer port>`). It then requires the process's executable path to equal `auth.proxy_peer_path` and its code signature to be valid for the Apple team identifier `auth.proxy_peer_team_id`. `hs service install` resolves both from the running Tailscale daemon and writes them (mutability `command`). If verification fails, every `Tailscale-User-*` header is ignored, the request is unauthenticated (401), and the event is audited (category `auth`, at most once per minute per reason). On Linux CI and in the e2e harness the check is replaced by a test hook that names the allowed peer PID; the hook is honored only in fake mode (`runtime.adapters = "fake"`, which refuses the default `HS_HOME`, section 4.6), so a service running with real adapters never accepts it.
+- **Peer verification** (`runtime/peer.py`), once per connection, before any header is read. For the Unix socket the server reads the peer PID with `getsockopt(LOCAL_PEERPID)`; for TCP it finds the process that owns the peer's source port on `127.0.0.1` (the macOS `proc_pidinfo` socket list, falling back to `lsof -nP -iTCP@127.0.0.1:<peer port>`). It then requires the process's executable path to equal `auth.proxy_peer_path` and its code signature to be valid for the Apple team identifier `auth.proxy_peer_team_id`. `hs service install` resolves both from the running Tailscale daemon and writes them (mutability `command`). If verification fails, every `Tailscale-User-*` header is ignored, the request is unauthenticated (401), and the event is audited (category `auth`, at most once per minute per reason). On Linux CI and in the e2e harness the check is replaced by a test hook that names the allowed peer PID, the environment variable `HS_FAKE_PEER_PID`; the hook is honored only in fake mode (`runtime.adapters = "fake"`, which refuses the default `HS_HOME`, section 4.6), so a service running with real adapters never accepts it.
 - Identity comes only from `Tailscale-User-Login` on a verified connection; requests without it (for example from tagged nodes) get 401, logins not in the allowlist get 403. Bearer tokens are rejected here (401) so a token can never be used from the overlay.
 - **Local listener** (`127.0.0.1:8765`). Bearer tokens only. Any `Tailscale-User-*` header is ignored for authentication, logged as `auth.header_spoof`, and raises alert `header_spoof` (at most once per hour).
-- **Host check.** Local listener: `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding defense). Proxy listener: `Host` must be `auth.overlay_hostname`, `127.0.0.1:<proxy_port>` or `localhost:<proxy_port>`.
-- **Rate limit.** Authentication failures are limited to `auth.failure_rate_per_min` (10) per source (per listener and peer process); further attempts in that minute get 429 `rate_limited` without evaluation and are audited once (platform FR-28.6).
+- **Host check.** Local listener: `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding defense). Proxy listener: `Host` must be `auth.overlay_hostname`, `127.0.0.1:<proxy_port>` or `localhost:<proxy_port>`. Any other value gets 403 `forbidden`.
+- **Rate limit.** Authentication failures are limited to `auth.failure_rate_per_min` (10) per source; further attempts in that minute get 429 `rate_limited` without evaluation and are audited once (platform FR-28.6). A source is a listener and a peer process, and on a verified proxy connection also the overlay login: one daemon carries every overlay user, and a refused user must not lock the owner out. The audit log gets at most one entry per minute, listener and reason, whatever the number of processes; on the local listener the first `auth.failure_rate_per_min` authentication failures of a minute are also audited one by one.
 - **Residual risk.** A process running as root is outside this boundary; a same-user process cannot pass peer verification, because it is not the signed Tailscale daemon. Same-user processes can still use the CLI token for reads and safe writes, but cannot confirm a disruptive or security action without the PIN (section 6.6). `hs doctor` warns if other interactive user accounts exist.
 
 Browser protections on the proxy listener (section 8.3 gives the rationale):
@@ -1409,7 +1409,7 @@ Scope column: `R` = any authenticated principal including `agent_mcp`; `O` = own
 
 ```json
 {
-  "service": {"state": "running", "version": "2.0.0", "mode": "shadow", "started_at": "...", "schema_version": 1},
+  "service": {"state": "running", "version": "2.0.0", "mode": "shadow", "started_at": "...", "uptime_s": 3600, "schema_version": 1},
   "presence": {"location": "home", "source": "router", "last_cycle_at": "...", "last_cycle_ms": 1840,
                "present": 20, "absent": 10, "unknown": 2},
   "integrations": [{"name": "router", "enabled": true, "state": "ok", "breaker": "closed", "last_success_at": "..."}],
@@ -1417,9 +1417,11 @@ Scope column: `R` = any authenticated principal including `agent_mcp`; `O` = own
   "actions": {"pending_requests": 0},
   "jobs": [{"job": "presence.cycle", "last_status": "ok", "last_run_at": "...", "next_run_at": "..."}],
   "health_score": {"score": 87, "computed_at": "..."},
-  "database": {"size_bytes": 10485760, "last_backup_at": "...", "last_integrity": "ok"}
+  "database": {"size_bytes": 10485760, "writer_queue_depth": 0, "last_backup_at": "...", "last_integrity": "ok"}
 }
 ```
+
+A part that is not built yet, or has no data yet, is `null`.
 
 **Devices and suggestions**
 

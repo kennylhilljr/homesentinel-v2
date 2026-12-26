@@ -35,6 +35,7 @@ from homesentinel.secrets.memory import MemorySecretStore
 from homesentinel.secrets.redact import Redactor
 from homesentinel.timeutil import ManualClock
 from homesentinel.version import __version__
+from tests.service import listener_environ
 
 SITE = '[site]\nsubnet = "10.77.0.0/24"\n[router]\nhost = "10.77.0.1"\n'
 NOW = 1_792_332_180_000
@@ -50,11 +51,17 @@ class Home:
         self.settings.write_text(SITE)
         self.settings.chmod(0o600)
         self.database = self.path / "data" / "homesentinel.db"
+        self.listeners = listener_environ()
         self.log = self.user / "Library/Logs/HomeSentinel-v2/homesentinel.log"
 
     @property
     def environ(self) -> dict[str, str]:
-        return {"HOME": str(self.user), "HS_HOME": str(self.path), "PATH": os.environ["PATH"]}
+        return {
+            "HOME": str(self.user),
+            "HS_HOME": str(self.path),
+            "PATH": os.environ["PATH"],
+            **self.listeners,
+        }
 
     def options(self, **more: Any) -> Options:
         values: dict[str, Any] = {
@@ -135,7 +142,7 @@ def test_a_second_start_is_refused_and_sigterm_stops_cleanly(home: Home, start: 
     assert not lockfile.refusal_path(home.path).exists()
 
     first.send_signal(signal.SIGHUP)
-    wait_for_log(home, "sighup_ignored", first)
+    wait_for_log(home, "tokens_reloaded", first)
     started = time.monotonic()
     first.send_signal(signal.SIGTERM)
     assert first.wait(timeout=10) == 0
@@ -430,8 +437,10 @@ async def test_an_unusable_home_stops_with_73(home: Home) -> None:
 
 
 async def test_the_posture_check_runs_at_startup_and_the_checkpoint_works(home: Home) -> None:
+    port = home.listeners["HS__SERVER__PORT"]
+
     async def funnel(arguments: Sequence[str]) -> str:
-        site = {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"}}}
+        site = {"Handlers": {"/": {"Proxy": f"http://127.0.0.1:{port}"}}}
         return json.dumps({"Web": {"a:443": site}, "AllowFunnel": {"a:443": True}})
 
     clock = ManualClock(NOW)
