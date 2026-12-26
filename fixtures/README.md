@@ -46,7 +46,7 @@ Golden sets of the detectors (`insights/`) and the inputs of the migration tests
 
 A value has one replacement within a recording. The numbers of placeholders can differ between two recordings.
 
-A name of one or two characters is replaced where it is a whole value or a whole part of a path, but not inside other text, so look for such names yourself. A name of digits only is replaced in fields for names, in paths and, from three digits on, in text.
+A name of one or two characters is replaced where it is a whole value or a whole part of a path, but not inside other text, so look for such names yourself. A name of digits only is replaced in fields for names, in paths and, from three digits on, in text. As a key it is refused like any other name; if it is an index of the protocol, declare it in `fields`.
 
 A device can be called like a word of the protocol. Its name is replaced everywhere, also in paths and file names, except where the adapter module declares the word in `LAYOUT`:
 

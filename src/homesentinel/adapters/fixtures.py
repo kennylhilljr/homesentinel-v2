@@ -350,8 +350,7 @@ class Sanitizer:
             or _simple(key) in _KNOWN_FIELDS | self._denied
             or _is_address(key)
         )
-        is_name = key in self._whole_names and not key.isdigit()  # a number can be an index
-        if not known and (is_name or self._without_names(key) != key):
+        if not known and (key in self._whole_names or self._without_names(key) != key):
             # Nothing here tells a field from a device. A guess would publish the name of a
             # device, or change the format so that no replay works.
             raise FixtureError(
@@ -464,8 +463,7 @@ class Sanitizer:
                 break
         whole = str(self._redactor.fixture(path))
         if _ACCOUNT_MARKER in whole:
-            parts = _MARKER.sub(REDACTED, whole).split("/")
-            return self._plain("/".join(self._whole_names.get(part, part) for part in parts))
+            path = _MARKER.sub(REDACTED, whole)  # the value can have a slash
         path = self._without_names(path, [name for name in self._names if "/" in name])
         # The parts go one by one, or a ``;stok=`` would take all that follow.
         return "/".join(self._whole_names.get(part) or self.text(part) for part in path.split("/"))

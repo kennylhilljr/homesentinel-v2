@@ -637,6 +637,41 @@ async def test_a_short_device_name_beside_a_registered_value_is_replaced(
     assert json.loads(file.read_text())["request"]["path"] == "/host-01/REDACTED/state"
 
 
+@pytest.mark.parametrize("routes", [(), ("/{a}/{b}/admin",), ("/{a}/x;auth={b}/admin",)])
+@pytest.mark.parametrize("name", ["auth", "psk"])
+@pytest.mark.parametrize("last", [False, True])
+async def test_a_registered_value_in_a_path_does_not_hide_another_credential(
+    recorder: FixtureRecorder, routes: tuple[str, ...], name: str, last: bool
+) -> None:
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=Layout(routes))
+    # The redactor must not find a secret name in the account, or it removes the rest by itself.
+    recorder.redactor.register("router/host-key", "late-secret/value")  # which has a slash
+    path = f"/late-secret/value/x;{name}=opaque-session" + ("" if last else "/admin")
+    (file,) = await record_http(recorder, {path: {}})
+    saved = json.loads(file.read_text())["request"]["path"]
+    assert saved == f"/REDACTED/x;{name}=REDACTED" + ("" if last else "/admin")
+    shown = file.name + file.read_text()
+    assert "opaque" not in shown and "late-secret" not in shown
+
+
+async def test_a_number_that_is_also_a_name_can_be_declared_as_an_index(
+    recorder: FixtureRecorder,
+) -> None:
+    layout = Layout(("/state",), fields=frozenset({"7"}))
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=layout)
+    files = await record_http(recorder, {"/state": {"7": {"up": 1}}, "/list": [{"hostname": "7"}]})
+    assert json.loads(files[0].read_text())["response"]["json"] == {"7": {"up": 1}}
+
+
+@pytest.mark.parametrize("part", ["query", "form", "json"])
+def test_a_numeric_name_as_a_key_of_a_request_is_refused(redactor: Redactor, part: str) -> None:
+    made = sanitizer(redactor)
+    made.text(json.dumps({"hostname": "7"}))
+    request = {"method": "POST", "path": "/", "headers": {}, part: {"7": "x"}}
+    with pytest.raises(FixtureError, match="LAYOUT"):
+        made.exchange(Exchange("", request, {}))
+
+
 def test_a_short_device_name_is_replaced_as_a_whole_value_only(redactor: Redactor) -> None:
     data = {"hostname": "tv", "selected": "tv", "note": "a tv set", "client_id": "1", "on": "1"}
     assert clean(data, redactor) == {
@@ -720,10 +755,15 @@ async def test_json_beside_a_quoted_value_of_several_lines(
 
 
 def test_mixed_output_takes_linear_time(redactor: Redactor) -> None:
-    text = "a.b='x' c=\"y\" name='z'\n{\"up\":1}\n" * 8000
-    start = time.process_time()
-    assert sanitizer(redactor).text(text).count('{"up":1}') == 8000
-    assert time.process_time() - start < 5
+    def seconds(count: int) -> float:
+        text = "a.b='x' c=\"y\" name='z'\n{\"up\":1}\n" * count
+        start = time.process_time()
+        assert sanitizer(redactor).text(text).count('{"up":1}') == count
+        return time.process_time() - start
+
+    # A busy computer slows all of them, so only the growth counts: 8 if linear, 64 if quadratic.
+    before, large, after = seconds(1000), seconds(8000), seconds(1000)
+    assert large / max(before, after) < 24
 
 
 async def test_protocol_names_with_a_hyphen_survive(recorder: FixtureRecorder) -> None:
@@ -741,7 +781,7 @@ async def test_protocol_names_with_a_hyphen_survive(recorder: FixtureRecorder) -
     assert answer.json() == {"device-status": "host-02"}
 
 
-@pytest.mark.parametrize("name", ["device-status", "officeprinter", "kens-tv.lan"])
+@pytest.mark.parametrize("name", ["device-status", "officeprinter", "kens-tv.lan", "tv", "7", "42"])
 async def test_a_key_that_could_be_a_device_is_refused_until_it_is_declared(
     recorder: FixtureRecorder, name: str
 ) -> None:
