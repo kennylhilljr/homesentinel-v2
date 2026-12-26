@@ -654,6 +654,39 @@ async def test_a_registered_value_in_a_path_does_not_hide_another_credential(
     assert "opaque" not in shown and "late-secret" not in shown
 
 
+@pytest.mark.parametrize(
+    ("path", "route", "expected"),
+    [
+        ("/SECRET/opaque-1", "/{a}/{b}/{auth}", "/REDACTED/REDACTED"),
+        ("/SECRET/opaque-1", "/{a}/{b}/{psk}", "/REDACTED/REDACTED"),
+        ("/opaque-1/SECRET/state", "/{auth}/{a}/{b}/state", "/REDACTED/REDACTED/state"),
+        ("/SECRET/x/SECRET/opaque-1", "/{a}/{b}/x/{c}/{d}/{key}", "/REDACTED/x/REDACTED/REDACTED"),
+        # Both in one part.
+        ("/x/opaque-1SECRET", "/x/{auth}/{a}", "/x/REDACTED"),
+        ("/x/SECRETopaque-1", "/x/{a}/{auth}", "/x/REDACTED"),
+        ("/x/opaque-1 other-secret", "/x/{auth}", "/x/REDACTED"),
+        # What is done to one part must not leave the other half of the value.
+        ("/SECRET/state", "/{hostname}/{a}/state", "/REDACTED/state"),
+        ("/x;auth=SECRET/state", "/x;auth={a}/{b}/state", "/REDACTED/state"),
+        ("/x;stok=opaque-1SECRET1/state", "/other", "/x;stok=REDACTED/state"),
+        # A registered value can also be in a fixed part.
+        ("/other-secret/tv", "/other-secret/{hostname}", "/REDACTED/host-01"),
+        ("/x;id=other-secret/tv", "/x;id={a}/{hostname}", "/x;id=REDACTED/host-01"),
+    ],
+)
+async def test_a_route_and_registered_values_work_together(
+    recorder: FixtureRecorder, path: str, route: str, expected: str
+) -> None:
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=Layout((route,)))
+    recorder.redactor.register("router/host-key", "late-secret/tail-value")
+    recorder.redactor.register("router/other", "other-secret")
+    (file,) = await record_http(recorder, {path.replace("SECRET", "late-secret/tail-value"): {}})
+    assert json.loads(file.read_text())["request"]["path"] == expected
+    shown = file.name + file.read_text()
+    for real in ("opaque", "late-", "tail-", "other-"):
+        assert real not in shown
+
+
 async def test_a_number_that_is_also_a_name_can_be_declared_as_an_index(
     recorder: FixtureRecorder,
 ) -> None:

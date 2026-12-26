@@ -218,7 +218,8 @@ class Sanitizer:
     def exchange(self, exchange: Exchange) -> tuple[Exchange, list[str]]:
         """Return a sanitized copy, and the MAC pseudonyms in it."""
         self._macs = set()
-        what = exchange.request.get("command") or self._route(exchange.request.get("path", ""))
+        path = exchange.request.get("path", "")
+        what = exchange.request.get("command") or self._route(path) or path
         self._whole_is_map = what in self._layout.maps_by_name
         request = {key: self._part(key, item) for key, item in exchange.request.items()}
         response = {
@@ -447,34 +448,48 @@ class Sanitizer:
     def _redacted(self, text: str) -> str:
         return _MARKER.sub(REDACTED, str(self._redactor.fixture(text)))
 
-    def _route(self, path: str) -> str:
-        """Return the declared route of a path, or the path."""
-        return next((route for route, shape in self._routes if shape.fullmatch(path)), path)
+    def _route(self, path: str) -> str | None:
+        """Return the declared route of a path."""
+        return next((route for route, shape in self._routes if shape.fullmatch(path)), None)
 
     def _path(self, path: str) -> str:
-        """Sanitize a path. Only a declared route tells which of its parts are fixed."""
-        for route, shape in self._routes:
-            if match := shape.fullmatch(path):
-                values = iter(match.groups())
-                # No value has a slash, so the parts of the route are those of the path.
-                clean = "/".join(self._route_part(part, values) for part in route.split("/"))
-                if _ACCOUNT_MARKER not in str(self._redactor.fixture(clean)):
-                    return clean
-                break
-        whole = str(self._redactor.fixture(path))
-        if _ACCOUNT_MARKER in whole:
-            path = _MARKER.sub(REDACTED, whole)  # the value can have a slash
-        path = self._without_names(path, [name for name in self._names if "/" in name])
-        # The parts go one by one, or a ``;stok=`` would take all that follow.
-        return "/".join(self._whole_names.get(part) or self.text(part) for part in path.split("/"))
+        """Sanitize a path. Only a declared route tells which of its parts are fixed.
 
-    def _route_part(self, part: str, values: Iterator[str]) -> str:
-        """Sanitize one part of a declared route, with the next values in its braces."""
-        pieces = re.split(r"\{(\w+)\}", part)  # every second one is a name
+        Registered values go first, while the path is still as it was sent. After any other change
+        half of one could be left, which nothing recognizes.
+        """
+        spans = self._redactor.registered_spans(path)
+        route = self._route(path)
+        if route is None:
+            path = _without_spans(path, 0, len(path), spans)
+            path = self._without_names(path, [name for name in self._names if "/" in name])
+            # The parts go one by one, or a ``;stok=`` would take all that follow.
+            parts = path.split("/")
+            return "/".join(self._whole_names.get(part) or self.text(part) for part in parts)
+        clean: list[str] = []
+        position, joined = 0, False
+        # No value in braces has a slash, so the parts of the route are those of the path.
+        for shape, part in zip(route.split("/"), path.split("/"), strict=True):
+            end = position + len(part)
+            joins_next = any(start <= end < stop for start, stop in spans)
+            if joined or joins_next:  # a registered value has the slash beside this part
+                if not joined:
+                    clean.append(REDACTED)
+            else:
+                clean.append(self._route_part(shape, _without_spans(path, position, end, spans)))
+            position, joined = end + 1, joins_next
+        return "/".join(clean)
+
+    def _route_part(self, shape: str, part: str) -> str:
+        """Sanitize a part of a path that has this shape in the declared route."""
+        pieces = re.split(r"\{(\w+)\}", shape)  # every second one is a name
         if len(pieces) == 1:
             return part
-        for index in range(1, len(pieces), 2):
-            name, value = pieces[index], next(values)
+        match = _route_pattern(shape).fullmatch(part)
+        if match is None:  # a registered value was in what is fixed
+            return REDACTED
+        for index, value in zip(range(1, len(pieces), 2), match.groups(), strict=True):
+            name = pieces[index]
             if self._kind(name) is None and not self._is_denied(name):
                 # The name in the braces says nothing, but one before them can: `;host={value}`.
                 found = [*_ASSIGNMENT.finditer(pieces[index - 1])]
@@ -674,6 +689,16 @@ class Sanitizer:
             return match[0]
         # The last part can hold a MAC address, and the first names the line of the owner.
         return f"2001:db8::{self._number('ipv6', str(address)):x}"
+
+
+def _without_spans(text: str, start: int, end: int, spans: Sequence[tuple[int, int]]) -> str:
+    """Return this part of the text, with a replacement for each span in it."""
+    pieces = []
+    for first, last in spans:
+        if start <= first and last <= end:
+            pieces += [text[start:first], REDACTED]
+            start = last
+    return "".join([*pieces, text[start:end]])
 
 
 def _end(shape: re.Pattern[str], text: str, position: int) -> int:

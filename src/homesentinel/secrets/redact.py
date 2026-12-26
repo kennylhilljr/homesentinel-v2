@@ -267,6 +267,22 @@ class Redactor:
         """Return the text without registered values, values of secret names and known shapes."""
         return self._clean(text, is_secret_name)
 
+    def registered_spans(self, text: str) -> list[tuple[int, int]]:
+        """Return where registered values stand, in any form and in order. No spans overlap."""
+        found = [
+            (match.start(), match.start() + len(form))
+            for form in self._registry.forms
+            if form in text
+            for match in re.finditer(f"(?={re.escape(form)})", text)  # they can overlap
+        ]
+        spans: list[tuple[int, int]] = []
+        for start, end in sorted(found):
+            if spans and start < spans[-1][1]:
+                spans[-1] = (spans[-1][0], max(end, spans[-1][1]))
+            else:
+                spans.append((start, end))
+        return spans
+
     def _clean(self, text: str, secret: NameRule) -> str:
         registry = self._registry
 
