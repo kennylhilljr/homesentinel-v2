@@ -2,7 +2,9 @@
 
 import ast
 import asyncio
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -20,13 +22,17 @@ from homesentinel.adapters.base import (
     CallRefused,
     CircuitOpen,
     HealthState,
+    ProtocolError,
     RateLimited,
     SecretMissing,
     SessionExpired,
     TransientError,
     Unsupported,
+    VerifyStatus,
+    WriteResult,
 )
 from homesentinel.config.schema import DecoSettings
+from homesentinel.runtime.logging import ERROR_SUMMARIES
 from homesentinel.secrets.store import SecretStoreError
 from tests.contract.contract_suite import (
     HOUR,
@@ -483,7 +489,7 @@ async def test_a_slow_call_times_out(service: Service) -> None:
 
 
 async def test_a_slow_login_times_out_and_counts_once(service: Service) -> None:
-    await service.restart(timeout_s=0.5)
+    await service.restart(timeout_s=1)
     service.adapter.login = asyncio.Event().wait
     assert isinstance(await service.poll(), TransientError)
     [row] = service.rows("SELECT outcome FROM adapter_login_attempts")
@@ -535,7 +541,7 @@ async def test_a_missing_secret_uses_no_login(service: Service) -> None:
 
 async def test_a_secret_that_nobody_declared_is_reported_too(service: Service) -> None:
     async def fn() -> str:
-        return str(service.adapter.ctx.secret("password"))
+        return str(await service.adapter.ctx.secret("password"))
 
     assert await _call(service, fn) == PASSWORD
     service.secrets.delete("deco/password")
@@ -614,3 +620,245 @@ async def test_state_survives_a_restart(service: Service) -> None:
     assert await service.runner.health("deco") == before
     assert before.breaker is BreakerState.CLOSED
     assert isinstance(await service.poll(), BackoffActive)
+
+
+# Results that overlap
+
+
+@pytest.mark.parametrize("kind", ["read", "write"])
+async def test_the_login_does_not_run_under_another_kind(service: Service, kind: Any) -> None:
+    with pytest.raises(ValueError, match="login"):
+        await service.runner.call("deco", "x", service.adapter.login, kind)
+    assert service.fake.contacts == []
+
+
+@pytest.mark.parametrize("blocked", ["finish_login", "save_health"])
+@pytest.mark.parametrize("ending", ["cancel", "timeout"])
+async def test_a_refused_login_locks_whatever_ends_the_call(
+    service: Service, monkeypatch: pytest.MonkeyPatch, blocked: str, ending: str
+) -> None:
+    await service.restart(max_failed_logins=1, timeout_s=1 if ending == "timeout" else 20)
+    service.fake.fail_logins("auth")
+    entered, release = asyncio.Event(), asyncio.Event()
+    write = getattr(service.storage, blocked)
+
+    async def slow(*args: Any) -> None:
+        entered.set()
+        await release.wait()
+        await write(*args)
+
+    monkeypatch.setattr(service.storage, blocked, slow)
+    task = asyncio.create_task(service.poll())
+    await entered.wait()
+    if ending == "cancel":
+        task.cancel()
+        await asyncio.sleep(0.01)
+    else:
+        await asyncio.sleep(1.2)
+    release.set()
+    if ending == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert isinstance(await task, AuthError)
+    assert await _state(service) == ("auth_failed", "locked", "lockout_guard")
+    assert _alerts(service) == [("integration_auth_locked", "critical", 1)]
+    [row] = service.rows("SELECT outcome FROM adapter_login_attempts")
+    assert row["outcome"] == "auth_failed"
+    await service.restart()
+    assert isinstance(await service.poll(), CircuitOpen)
+
+
+async def test_a_write_error_after_a_refused_login_still_locks(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fail(*_: Any) -> None:
+        raise RuntimeError("the writer is busy")
+
+    await service.restart(max_failed_logins=1)
+    service.fake.fail_logins("auth")
+    monkeypatch.setattr(service.storage, "finish_login", fail)
+    await service.poll()
+    assert (await _state(service))[1] == "locked"
+
+
+async def test_an_older_success_keeps_the_wait_of_the_vendor(service: Service) -> None:
+    release = asyncio.Event()
+    older = await _started(service, release.wait)
+    limited = RateLimited(retry_after_s=120)
+    assert await _outcome(service, limited) is limited
+    release.set()
+    assert await older is True
+    health = await service.runner.health("deco")
+    assert (health.next_attempt_at, health.last_success_at) == (START + 120_000, START)
+    assert (health.state, health.consecutive_failures) == (HealthState.DEGRADED, 1)
+    for manual in (False, True):
+        assert isinstance(await service.poll(manual=manual), BackoffActive)
+    service.clock.advance(120_000)
+    assert await service.poll() is None
+    assert await _state(service) == ("ok", "closed", None)
+
+
+async def test_an_overlapping_failure_keeps_the_wait_of_the_vendor(service: Service) -> None:
+    release = asyncio.Event()
+
+    async def fn() -> None:
+        await release.wait()
+        raise TransientError
+
+    older = await _started(service, fn)
+    await _outcome(service, RateLimited(retry_after_s=120))
+    release.set()
+    await asyncio.gather(older, return_exceptions=True)
+    service.clock.advance(119_999)
+    await service.restart()
+    for manual in (False, True):
+        error = await service.poll(manual=manual)
+        assert isinstance(error, BackoffActive)
+        assert error.next_attempt_at == START + 120_000
+
+
+async def test_a_login_from_before_a_reset_gives_no_session(service: Service) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    login = service.adapter.login
+
+    async def slow() -> None:
+        await login()
+        entered.set()
+        await release.wait()
+
+    service.adapter.login = slow
+    task = asyncio.create_task(service.poll())
+    await entered.wait()
+    service.adapter.login = login
+    await service.runner.reset("deco")
+    release.set()
+    assert await task is None
+    assert len(service.fake.logins) == 2  # the second one with the changed secret
+    assert await service.poll() is None
+    assert len(service.fake.logins) == 2
+
+
+# Codes, secrets and writes
+
+
+async def test_a_secret_in_the_form_of_a_code_is_not_stored(
+    service: Service, caplog: pytest.LogCaptureFixture
+) -> None:
+    canary = "hscanary_5d0c7f0e"
+    service.redactor.register("deco/password", canary)
+    for code in (canary, "hscanary_never_registered"):
+        error = await _outcome(service, AuthError(code))
+        assert error is not None and error.code == "invalid_code"
+        service.clock.advance(HOUR)
+    for text in (service.dump(), caplog.text, *(str(vars(item)) for item in caplog.records)):
+        assert "hscanary" not in text
+
+
+def test_every_code_of_the_contract_has_a_summary() -> None:
+    kinds = [AdapterError]
+    for kind in kinds:
+        kinds += kind.__subclasses__()
+    assert {kind.default_code for kind in kinds} <= set(ERROR_SUMMARIES)
+
+
+async def test_a_status_that_is_none_is_not_shown(service: Service) -> None:
+    status: Any = "hscanary"
+    error = await _outcome(service, TransientError(status=status))
+    assert isinstance(error, TransientError)
+    assert "hscanary" not in f"{error} {service.dump()}"
+
+
+async def test_a_slow_keychain_blocks_no_other_call(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+    get = service.secrets.get
+
+    def slow(name: str) -> str:
+        entered.set()
+        release.wait(2)
+        return get(name)
+
+    monkeypatch.setattr(service.secrets, "get", slow)
+    reading = asyncio.create_task(service.poll())
+    assert await asyncio.to_thread(entered.wait, 5)
+    await _call(service, service.adapter.capabilities)
+    assert not reading.done()
+    release.set()
+    assert await reading is None
+
+
+async def test_a_missing_secret_stays_the_reason_until_it_is_there(service: Service) -> None:
+    missing = ("auth_failed", "closed", "secret_missing")
+    service.secrets.delete("deco/password")
+    await service.restart()
+    await _call(service, service.adapter.capabilities)
+    assert await _state(service) == missing
+    await service.runner.reset("deco")
+    assert await _state(service) == missing
+    service.secrets.set("deco/password", PASSWORD)
+    await _call(service, service.adapter.capabilities)
+    assert await _state(service) == ("ok", "closed", None)
+
+
+def _written(status: VerifyStatus, code: str | None = None) -> Callable[[], Awaitable[WriteResult]]:
+    async def fn() -> WriteResult:
+        return WriteResult(status, {"value": "on"}, {"value": "off"}, None, code)
+
+    return fn
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (None, "write_failed"),
+        ("response_changed", "response_changed"),
+        ("hscanary", "invalid_code"),
+    ],
+)
+async def test_a_failed_write_is_a_failure(service: Service, code: str | None, reason: str) -> None:
+    await _open(service)
+    service.clock.advance(900_000)
+    fn = _written(VerifyStatus.FAILED, code)
+    result = await service.runner.call("deco", "write", fn, "write")
+    assert result == await fn()
+    assert await _state(service) == ("failing", "open", reason)
+    health = await service.runner.health("deco")
+    assert (health.consecutive_failures, health.last_success_at) == (2, None)
+
+
+async def test_a_failed_write_can_report_a_refused_login(service: Service) -> None:
+    fn = _written(VerifyStatus.FAILED, "lockout_guard")
+    await service.runner.call("deco", "write", fn, "write")
+    assert await _state(service) == ("auth_failed", "locked", "lockout_guard")
+
+
+async def test_an_unverified_write_shows_a_working_integration(service: Service) -> None:
+    await _open(service)
+    service.clock.advance(900_000)
+    result = await service.runner.call("deco", "write", _written(VerifyStatus.UNVERIFIED), "write")
+    assert result.status is VerifyStatus.UNVERIFIED
+    assert await _state(service) == ("ok", "closed", None)
+
+
+# The shared cases themselves
+
+
+@pytest.mark.parametrize("flaw", ["ignores the answer", "asks nobody"])
+async def test_the_redaction_case_fails_for_an_adapter_that_shows_no_error(
+    service: Service, caplog: pytest.LogCaptureFixture, flaw: str
+) -> None:
+    async def read(adapter: Any) -> object:
+        if flaw == "asks nobody":
+            raise ProtocolError
+        try:
+            return await adapter.read()
+        except ProtocolError:
+            return None
+
+    service.case = replace(service.case, read=read)
+    with pytest.raises(AssertionError):
+        await AdapterContract().test_an_error_body_appears_nowhere(
+            service, caplog, "fail_reads", "protocol"
+        )

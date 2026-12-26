@@ -75,7 +75,8 @@ class AdapterError(Exception):
     """A failed call. ``code`` is a stable snake_case code, and ``status`` an HTTP status.
 
     ``message`` may hold upstream text: the runner replaces it before anyone else sees the error.
-    A ``code`` that does not look like one could be such text, so it becomes ``invalid_code``.
+    A ``code`` could be such text too, so the runner turns every code without an entry in
+    ``ERROR_SUMMARIES`` into ``invalid_code``.
     """
 
     default_code: ClassVar[str] = "adapter_error"
@@ -144,6 +145,10 @@ class SecretMissing(AdapterError):
 
     default_code = "secret_missing"
 
+    def __init__(self, field: str) -> None:
+        super().__init__()
+        self.field = field
+
 
 class CallRefused(AdapterError):
     """The runner did not make the call, or stopped it. Jobs record ``skipped_backoff``.
@@ -208,7 +213,7 @@ class AdapterContext[S: AdapterSettings]:
         *,
         settings: Callable[[], S],
         http: httpx.AsyncClient,
-        secret: Callable[[str], str],
+        secret: Callable[[str], Awaitable[str]],
         ensure_login: Callable[[], Awaitable[None]],
         count_request: Callable[[], None],
     ) -> None:
@@ -224,9 +229,12 @@ class AdapterContext[S: AdapterSettings]:
         """The settings section of the adapter, which can change while the service runs."""
         return self._settings()
 
-    def secret(self, field: str) -> str:
-        """Read ``<integration>/<field>`` and register it for redaction."""
-        return self._secret(field)
+    async def secret(self, field: str) -> str:
+        """Read ``<integration>/<field>`` and register it for redaction.
+
+        Raises ``SecretMissing``. An adapter that can do without the secret catches that.
+        """
+        return await self._secret(field)
 
     async def ensure_login(self) -> None:
         """Log in unless there is a session. An adapter never calls its own ``login``.

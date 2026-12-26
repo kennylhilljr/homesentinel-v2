@@ -38,6 +38,8 @@ class ReferenceFake:
         self.reads = 0
         self.value = "off"
         self.ignore_writes = False
+        self.hide_writes = False
+        self._hidden = False
         self.retry_after = "120"
         self.transport = httpx.MockTransport(self._answer)
 
@@ -79,11 +81,12 @@ class ReferenceFake:
         if not self._valid or request.headers["X-Session"] != str(self._session):
             return httpx.Response(440)
         if request.method == "PUT":
+            self._hidden = self.hide_writes
             if not self.ignore_writes:
                 self.value = json.loads(request.content)["value"]
             return httpx.Response(200, json={})
         self.reads += 1
-        return httpx.Response(200, json={"value": self.value})
+        return httpx.Response(200, json={"value": None if self._hidden else self.value})
 
 
 class ReferenceAdapter:
@@ -101,7 +104,7 @@ class ReferenceAdapter:
         self.stopped = True
 
     async def login(self) -> None:
-        body = {"password": self.ctx.secret("password")}
+        body = {"password": await self.ctx.secret("password")}
         self._session = str((await self._send("POST", "/login", body))["session"])
 
     async def probe(self) -> None:
@@ -120,8 +123,10 @@ class ReferenceAdapter:
     async def write(self, value: str = "on") -> WriteResult:
         await self.ctx.ensure_login()
         await self._send("PUT", "/state", {"value": value})
-        observed = await self.read()
-        status = VerifyStatus.VERIFIED if observed == value else VerifyStatus.UNVERIFIED
+        observed = (await self._send("GET", "/state"))["value"]
+        if observed is None:  # the device does not tell
+            return WriteResult(VerifyStatus.UNVERIFIED, {"value": value}, None, None, None)
+        status = VerifyStatus.VERIFIED if observed == value else VerifyStatus.FAILED
         return WriteResult(status, {"value": value}, {"value": observed}, None, None)
 
     async def _send(self, method: str, path: str, body: object = None) -> dict[str, Any]:

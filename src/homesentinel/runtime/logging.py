@@ -48,7 +48,8 @@ _PACKAGE = "homesentinel."
 _QUIET_LOGGERS = ("httpcore", "httpx")  # they log raw URLs and headers below `warning`
 
 # The text that is logged for an adapter error, by its code. The first eight are the reason codes of
-# spec 4.4. An adapter with a new code adds its sentence here; until then the sentence is generic.
+# spec 4.4. An adapter with a new code adds its sentence here; until then the adapter runner
+# reports `invalid_code`, because an unknown code could be a secret or upstream text.
 ERROR_SUMMARIES: Mapping[str, str] = MappingProxyType(
     {
         "secret_missing": "a required Keychain item is missing",
@@ -67,6 +68,14 @@ ERROR_SUMMARIES: Mapping[str, str] = MappingProxyType(
         "connection_failed": "the connection failed",
         "secret_store_failed": "the Keychain could not be read",
         "internal_error": "the adapter has an unexpected error",
+        "write_failed": "the write failed or its read-back contradicts it",
+        "transient_error": "the vendor could not answer",
+        "unsupported": "the capability is not supported",
+        "integration_disabled": "the integration is disabled",
+        "circuit_open": "calls are stopped after repeated failures",
+        "backoff_active": "the next attempt is not due yet",
+        "call_refused": "the call was not made",
+        "adapter_error": "adapter call failed",
     }
 )
 _ERROR_CODE = re.compile("[a-z][a-z0-9_]{0,63}")

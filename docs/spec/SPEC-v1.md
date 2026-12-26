@@ -385,9 +385,9 @@ class Adapter(Protocol):
     async def capabilities(self) -> list[Capability]: ...
 ```
 
-`AdapterContext` gives an adapter: its typed settings section, `secret(field) -> str` (reads `<integration>/<field>` from the `SecretStore`, registering the value with the redactor), an `httpx.AsyncClient` built with the adapter's timeouts and the fixture transport when recording, and `ensure_login()`, which the adapter must call instead of calling `login()` directly.
+`AdapterContext` gives an adapter: its typed settings section, `async secret(field) -> str` (reads `<integration>/<field>` from the `SecretStore` in a worker thread, so that a slow Keychain blocks no other call, and registers the value with the redactor), an `httpx.AsyncClient` built with the adapter's timeouts and the fixture transport when recording, and `ensure_login()`, which the adapter must call instead of calling `login()` directly.
 
-Every adapter operation is invoked through `AdapterRunner.call(integration, op, fn, kind)` where `kind` is `read`, `write` or `login`. The runner, not the adapter, enforces budgets, the breaker, backoff, timeouts and health bookkeeping, and redacts every error before it is stored or logged.
+Every adapter operation is invoked through `AdapterRunner.call(integration, op, fn, kind)` where `kind` is `read`, `write` or `login`. The runner, not the adapter, enforces budgets, the breaker, backoff, timeouts and health bookkeeping, and redacts every error before it is stored or logged. An error code that is not registered in `ERROR_SUMMARIES` (`runtime/logging.py`) becomes `invalid_code`, because it could be a secret or upstream text. The adapter's `login` runs only with the kind `login`; the runner rejects it under any other kind.
 
 ### 4.2 Budgets
 
@@ -404,7 +404,7 @@ After a failure that counts (retryable or not), the runner sets `next_attempt_at
 
 `delay = max(min(<integration>.backoff_base_s, <integration>.backoff_max_s), uniform(0, min(<integration>.backoff_max_s, <integration>.backoff_base_s * 2 ** (consecutive_failures - 1))))`
 
-Defaults: base 5 s, max 900 s. `RateLimited` with a server hint uses `max(hint, delay)`. Calls before `next_attempt_at` are refused locally (`BackoffActive`, not `CircuitOpen`; the job records `skipped_backoff`, as for every `CallRefused`). "Retry now" and the connection test may end a backoff early, but not before the minimum backoff after the last failure or the server hint, and they never pass the breaker or a budget. There is no retry loop inside a single call except a single retry after `SessionExpired`.
+Defaults: base 5 s, max 900 s. `RateLimited` with a server hint uses `max(hint, delay)`. Calls before `next_attempt_at` are refused locally (`BackoffActive`, not `CircuitOpen`; the job records `skipped_backoff`, as for every `CallRefused`). "Retry now" and the connection test may end a backoff early, but not before the minimum backoff after the last failure or the server hint, and they never pass the breaker or a budget. When calls overlap, a success that began before a failure does not end the backoff of that failure, and a later failure never shortens a wait. There is no retry loop inside a single call except a single retry after `SessionExpired`.
 
 ### 4.4 Circuit breaker
 
@@ -421,7 +421,7 @@ Defaults: base 5 s, max 900 s. `RateLimited` with a server hint uses `max(hint, 
 - Breaker state, counters and `open_until` are persisted in `integration_health` and restored at startup.
 - `SessionExpired` is not an authentication failure; it triggers at most one re-login (within the login budget) and one retry of the call.
 
-Health state is derived, in this order: `disabled` if not enabled; `auth_failed` if `locked` or a required secret is missing; `failing` if `open` or `half_open`; `degraded` if the last call failed or a capability the UI needs is unsupported; `ok` after a successful call; `unknown` before the first call.
+Health state is derived, in this order: `disabled` if not enabled; `auth_failed` if `locked` or a required secret is missing; `failing` if `open` or `half_open`; `degraded` if the last call failed or a capability the UI needs is unsupported; `ok` after a successful call; `unknown` before the first call. A missing required secret stays the reason until the secret is there: neither a reset nor a successful call that does not need it clears `secret_missing`.
 
 Reason codes. `integration_health.last_error_code` carries a stable reason next to the state. The PRDs name a health condition as "state X with reason Y" using these codes:
 
@@ -443,6 +443,8 @@ Every write operation returns `WriteResult`:
 - `verified`: the read-back shows the intended state.
 - `unverified`: the write call returned success but the read-back could not confirm it within the adapter's verify window, or the read-back is not possible on this firmware. The UI shows "not confirmed"; this is never reported as success.
 - `failed`: the write call failed, or the read-back shows a state that contradicts the intended one.
+
+For the health of the integration, `failed` counts as a failed call (reason: the `error_code` of the result, or `write_failed`), and `verified` and `unverified` count as successful calls, because the vendor answered.
 
 Per-action verify windows are in the action catalog (section 6.9).
 

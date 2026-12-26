@@ -6,7 +6,8 @@ integration, and replaces the text of every error, which can hold an upstream bo
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from random import SystemRandom
@@ -33,6 +34,8 @@ from homesentinel.adapters.base import (
     SessionExpired,
     TransientError,
     Unsupported,
+    VerifyStatus,
+    WriteResult,
 )
 from homesentinel.adapters.breaker import Breaker
 from homesentinel.adapters.budget import WINDOW_MS, RequestBudget
@@ -110,6 +113,9 @@ class _Entry:
     logged_in: bool = False
     session: int = 0  # the number of the current or last session
     epoch: int = 0  # moves with the breaker, so that a late result is recognized
+    resets: int = 0  # tells a login that a reset made its session worthless
+    failures: int = 0  # every counted failure, so that an older success cannot erase one
+    missing: set[str] = field(default_factory=set)  # the secrets known to be absent
     trial: "_Call | None" = None  # the one call that a half-open breaker allows
 
 
@@ -119,7 +125,8 @@ class _Call:
     manual: bool
     epoch: int = 0
     session: int = 0  # the last session that this call can have used
-    failed: bool = False  # a login failed inside the call, and is recorded
+    failures: int = 0
+    login_error: AdapterError | None = None  # of a login inside the call; recorded there
     done: bool = False
 
 
@@ -197,18 +204,18 @@ class AdapterRunner:
             await adapter.start(context)
         except Exception:
             await http.aclose()
-            await self._mark(entry, "construct_error")
+            await self._mark_construct_error(entry)
             return
         entry.adapter, entry.http = adapter, http
-        try:
-            missing = await self._missing_secret(entry)
-        except SecretStoreError:
-            missing = False  # not known; the first login will tell
-        await self._mark(entry, "secret_missing" if missing else None)
+        with suppress(SecretStoreError):  # then it is not known; the first login will tell
+            await self._check_secrets(entry)
+        if entry.missing:
+            log_adapter_error(_log, self._redactor, SecretMissing.default_code, integration=name)
+        await self._update(entry)
 
     async def add_failed(self, integration: str, settings: AdapterSettings) -> None:
         """Mark an integration whose adapter could not be built as ``construct_error``."""
-        await self._mark(await self._restore(integration, settings, ()), "construct_error")
+        await self._mark_construct_error(await self._restore(integration, settings, ()))
 
     async def configure(self, integration: str, settings: AdapterSettings) -> None:
         """Apply changed settings, ``enabled`` included."""
@@ -222,12 +229,13 @@ class AdapterRunner:
         """Close the breaker and forget the failures, after a decision of the owner.
 
         For ``POST /integrations/{name}/reset`` and for a changed secret. The next call logs in
-        again. The login budget stays as it is.
+        again, even if a login is under way. The login budget stays as it is.
         """
         entry = self._entries[integration]
         entry.logged_in = False
         entry.trial = None
         entry.epoch += 1  # nothing that started before may count, except a refused login
+        entry.resets += 1
         unusable = entry.adapter is None
         await self._update(
             entry,
@@ -238,12 +246,15 @@ class AdapterRunner:
             last_error_code=entry.record.last_error_code if unusable else None,
             last_error=entry.record.last_error if unusable else None,
         )
+        with suppress(SecretStoreError):
+            await self._check_secrets(entry)
+        await self._update(entry)
 
     async def health(self, integration: str) -> Health:
         entry = self._entries[integration]
         now = self._clock.now_ms()
         logins = await self._storage.count_logins(integration, now_ms=now, window_ms=WINDOW_MS)
-        record = entry.record
+        record = self._shown(entry)
         return Health(
             integration=integration,
             enabled=record.enabled,
@@ -285,14 +296,18 @@ class AdapterRunner:
         ``manual`` is for "retry now" and the connection test. It allows a disabled integration
         and ends a backoff early, but never below the minimum backoff or the wait that the vendor
         asked for. It never passes a breaker or a budget. With the kind ``login``, ``fn`` must be
-        the ``login`` of the adapter, and runs under the rules of ``ensure_login``.
+        the ``login`` of the adapter, and runs under the rules of ``ensure_login``. No other kind
+        takes that function.
+
+        A ``WriteResult`` always reaches the caller. ``FAILED`` counts as a failure. ``UNVERIFIED``
+        counts as a success of the integration, which answered, though not of the write.
         """
         entry = self._entries[integration]
         call = _Call(entry, manual)
         run: Callable[[], Awaitable[T]] = fn
+        if entry.adapter is not None and (kind == "login") != (fn == entry.adapter.login):
+            raise ValueError("the login of the adapter, and nothing else, runs as a login call")
         if kind == "login":
-            if entry.adapter is not None and fn != entry.adapter.login:
-                raise ValueError("a login call can only run the login of the adapter")
             run = cast("Callable[[], Awaitable[T]]", lambda: self._login(entry, call))
         self._refuse(entry, call)
         breaker = entry.record.breaker.at(self._clock.now_ms())
@@ -302,15 +317,22 @@ class AdapterRunner:
         try:
             if breaker != entry.record.breaker:
                 await self._update(entry, breaker=breaker)
-            call.epoch = entry.epoch
+                self._refuse(entry, call)  # a late refused login may have locked it meanwhile
+            call.epoch, call.failures = entry.epoch, entry.failures
             _log.debug("adapter call op=%s kind=%s", op, kind, extra={"integration": integration})
             value, error = await self._run(call, run)
-            if error is None:
-                if not call.failed:
+            if call.login_error is not None:  # recorded already, and nothing outweighs it
+                if error is None:
+                    return cast(T, value)
+                error = self._clean(call.login_error)
+            elif error is not None:
+                await self._failed(call, error)
+            else:
+                if isinstance(value, WriteResult) and value.status is VerifyStatus.FAILED:
+                    await self._failed(call, self._write_error(value))
+                else:
                     await self._succeeded(call)
                 return cast(T, value)
-            if not call.failed:
-                await self._failed(call, error)
         finally:
             if entry.trial is call:
                 entry.trial = None
@@ -370,8 +392,9 @@ class AdapterRunner:
             self._refuse(entry, call)
             if entry.epoch != call.epoch and entry.record.breaker.state is not BreakerState.CLOSED:
                 raise CircuitOpen
-            if await self._missing_secret(entry):
-                raise SecretMissing
+            await self._check_secrets(entry)
+            if entry.missing:
+                raise SecretMissing(min(entry.missing))
             limit = entry.settings.login_budget_per_hour
             attempt = await self._storage.reserve_login(
                 entry.record.integration,
@@ -382,27 +405,40 @@ class AdapterRunner:
             if attempt is None:
                 raise self._exhausted(entry, "login", limit)
             assert entry.adapter is not None  # noqa: S101  (_refuse raised otherwise)
-            outcome: LoginOutcome = "error"
+            resets = entry.resets
+            outcome: LoginOutcome = "ok"
             error: AdapterError | None = None
             try:
                 await entry.adapter.login()
-                outcome = "ok"
             except Exception as raised:
                 error = self._clean(raised)
-                if isinstance(error, AuthError):
-                    outcome = "auth_failed"
-            finally:
-                await _complete(self._storage.finish_login(attempt, outcome))
+                outcome = "auth_failed" if isinstance(error, AuthError) else "error"
+            except BaseException:  # cancelled, perhaps by the timeout of the call
+                await _complete(self._storage.finish_login(attempt, "error"))
+                raise
+            # From here to the first await nothing can interrupt, so the outcome is never lost.
+            current = entry.resets == resets
+            if error is None and current:
+                entry.logged_in = True
+                entry.session += 1
+                call.session = entry.session
+                # Stored with the result of the call.
+                entry.record = replace(entry.record, consecutive_auth_failures=0)
+            if error is not None and not isinstance(error, CallRefused):
+                call.login_error = error
+            await _complete(self._settle_login(call, attempt, outcome))
             if error is not None:
-                if not isinstance(error, CallRefused):
-                    await self._failed(call, error)
-                    call.failed = True
                 raise error
-            entry.logged_in = True
-            entry.session += 1
-            call.session = entry.session
-            # Stored with the result of the call.
-            entry.record = replace(entry.record, consecutive_auth_failures=0)
+            if not current:
+                # It may have used the old secret. The call logs in once more, within the budget.
+                raise SessionExpired
+
+    async def _settle_login(self, call: _Call, attempt: int, outcome: LoginOutcome) -> None:
+        try:
+            if call.login_error is not None:
+                await self._failed(call, call.login_error)
+        finally:
+            await self._storage.finish_login(attempt, outcome)
 
     def _refuse(self, entry: _Entry, call: _Call) -> None:
         """Raise ``CallRefused`` if this call may not reach the vendor now."""
@@ -445,28 +481,39 @@ class AdapterRunner:
         log_adapter_error(_log, self._redactor, error.code, integration=integration)
         return error
 
-    def _secret(self, integration: str, item: str) -> str:
+    async def _secret(self, integration: str, item: str) -> str:
         name = f"{integration}/{item}"
         try:
-            value = self._secrets.get(name)
+            # In a thread, because the Keychain runs a child process.
+            value = await asyncio.to_thread(self._secrets.get, name)
         except SecretMissingError:
-            raise SecretMissing from None
+            raise SecretMissing(item) from None
         self._redactor.register(name, value)
         return value
 
-    async def _missing_secret(self, entry: _Entry) -> bool:
-        for item in entry.required_secrets:
+    async def _check_secrets(self, entry: _Entry) -> None:
+        """Find out which of the needed secrets are missing now."""
+        for item in sorted({*entry.required_secrets, *entry.missing}):
             name = f"{entry.record.integration}/{item}"
             # In a thread, because the Keychain runs a child process.
-            if not await asyncio.to_thread(self._secrets.exists, name):
-                return True
-        return False
+            if await asyncio.to_thread(self._secrets.exists, name):
+                entry.missing.discard(item)
+            else:
+                entry.missing.add(item)
 
     # Health.
 
     async def _succeeded(self, call: _Call) -> None:
         entry = call.entry
+        if entry.missing:
+            with suppress(SecretStoreError):
+                await self._check_secrets(entry)
         if call.epoch != entry.epoch:
+            return
+        now = self._clock.now_ms()
+        if call.failures != entry.failures:
+            # Something failed after this call began, and its wait still holds.
+            await self._update(entry, last_success_at=now)
             return
         await self._update(
             entry,
@@ -474,7 +521,7 @@ class AdapterRunner:
             next_attempt_at=None,
             consecutive_failures=0,
             consecutive_auth_failures=0,
-            last_success_at=self._clock.now_ms(),
+            last_success_at=now,
             last_error_code=None,
             last_error=None,
         )
@@ -493,10 +540,10 @@ class AdapterRunner:
             return
         now = self._clock.now_ms()
         if isinstance(error, SecretMissing):  # the vendor did not fail, so nothing counts
-            await self._update(
-                entry, last_failure_at=now, last_error_code=error.code, last_error=str(error)
-            )
+            entry.missing.add(error.field)
+            await self._update(entry, last_failure_at=now)
             return
+        entry.failures += 1
         failures = record.consecutive_failures + 1
         auth_failures = record.consecutive_auth_failures + auth
         breaker = record.breaker.failed(
@@ -505,13 +552,19 @@ class AdapterRunner:
             threshold=settings.breaker_failure_threshold,
             open_s=settings.breaker_open_s,
         )
-        code, text = error.code, str(error)
+        code: str | None = error.code
+        text: str | None = str(error)
         limit = max(1, settings.max_failed_logins)
         if auth and (code in _LOCKING or auth_failures >= limit):
             breaker = breaker.locked()
             if code not in _OWN_REASON:
                 code = "lockout_guard"
-                text = self._summary(code)
+                text = self._summary("lockout_guard")
+        wait = record.next_attempt_at or 0
+        limited = record.last_error_code == RateLimited.default_code and wait > now
+        if limited and breaker.state is not BreakerState.LOCKED:
+            # Calls overlap. The reason stays too, because "retry now" recognizes the wait by it.
+            code, text = record.last_error_code, record.last_error
         delay = backoff_delay_ms(
             failures,
             base_s=settings.backoff_base_s,
@@ -522,7 +575,7 @@ class AdapterRunner:
         await self._update(
             entry,
             breaker=breaker,
-            next_attempt_at=now + delay,
+            next_attempt_at=max(wait, now + delay),
             consecutive_failures=failures,
             consecutive_auth_failures=auth_failures,
             last_failure_at=now,
@@ -530,24 +583,30 @@ class AdapterRunner:
             last_error=text,
         )
 
-    async def _mark(self, entry: _Entry, code: str | None) -> None:
-        """Set a reason that is found without a call, or clear the one of the last start."""
-        if code is not None:
-            integration = entry.record.integration
-            log_adapter_error(_log, self._redactor, code, integration=integration)
-            await self._update(entry, last_error_code=code, last_error=self._summary(code))
-        elif entry.record.last_error_code in ("construct_error", "secret_missing"):
-            await self._update(entry, last_error_code=None, last_error=None)
-        else:
-            await self._update(entry)
+    async def _mark_construct_error(self, entry: _Entry) -> None:
+        code = "construct_error"
+        log_adapter_error(_log, self._redactor, code, integration=entry.record.integration)
+        await self._update(entry, last_error_code=code, last_error=self._summary(code))
 
     async def _update(self, entry: _Entry, **changes: Any) -> None:
-        record = replace(entry.record, enabled=entry.settings.enabled, **changes)
-        record = replace(record, state=_state(record))
+        """Change the record at once, then store it."""
+        record = replace(entry.record, **changes)
         if record.breaker.state is not entry.record.breaker.state:
             entry.epoch += 1
         entry.record = record
-        await _complete(self._storage.save_health(record))
+        await _complete(self._storage.save_health(self._shown(entry)))
+
+    def _shown(self, entry: _Entry) -> HealthRecord:
+        """Return the record as the world sees it.
+
+        A missing secret is a condition of its own. It covers the last error, and no success of a
+        call that does not need the secret can end it. The reason of a lock covers it in turn.
+        """
+        record = replace(entry.record, enabled=entry.settings.enabled)
+        if entry.missing and record.breaker.state is not BreakerState.LOCKED:
+            code = SecretMissing.default_code
+            record = replace(record, last_error_code=code, last_error=self._summary(code))
+        return replace(record, state=_state(record))
 
     async def _restore(
         self, integration: str, settings: AdapterSettings, required_secrets: Sequence[str]
@@ -555,6 +614,8 @@ class AdapterRunner:
         if old := self._entries.get(integration):
             await self._close(old)
         record = await self._storage.load_health(integration) or HealthRecord(integration)
+        if record.last_error_code in ("construct_error", SecretMissing.default_code):
+            record = replace(record, last_error_code=None, last_error=None)  # found again if so
         entry = _Entry(settings, record, required_secrets)
         self._entries[integration] = entry
         return entry
@@ -588,15 +649,24 @@ class AdapterRunner:
             error = AdapterError("secret_store_failed")
         else:
             error = AdapterError("internal_error")
+        # Only a known code is safe: a secret or an upstream answer can look like a code too.
+        if error.code not in ERROR_SUMMARIES:
+            error.code = "invalid_code"
         error.args = (self._summary(error.code, error.status),)
         error.__cause__ = error.__context__ = None
         error.__dict__.pop("__notes__", None)
         return error
 
+    def _write_error(self, result: WriteResult) -> AdapterError:
+        """Return the failure that a failed write stands for."""
+        code = result.error_code or "write_failed"
+        refused = code in _LOCKING | _OWN_REASON | {AuthError.default_code}
+        return self._clean(AuthError(code) if refused else AdapterError(code))
+
     def _summary(self, code: str, status: int | None = None) -> str:
         """Return the text for a code. ``log_adapter_error`` logs the same."""
         text = ERROR_SUMMARIES.get(code, "adapter call failed")
-        if status is not None:
+        if isinstance(status, int) and 100 <= status <= 599:
             text += f" (status {status:d})"
         return self._redactor.error_message(text)
 
@@ -618,6 +688,17 @@ def _state(record: HealthRecord) -> HealthState:
     return HealthState.OK
 
 
-async def _complete(write: Awaitable[None]) -> None:
-    """Wait for a write that must happen even if the caller is cancelled."""
-    await asyncio.shield(write)
+async def _complete(work: Coroutine[Any, Any, None]) -> None:
+    """Finish this work even if the caller is cancelled, and only then pass that on."""
+    task = asyncio.create_task(work)
+    cancelled: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError as error:
+            cancelled = error
+    if cancelled is not None:
+        if not task.cancelled():
+            task.exception()  # looked at, because the cancellation is what the caller gets
+        raise cancelled
+    task.result()

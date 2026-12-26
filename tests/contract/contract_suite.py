@@ -28,7 +28,6 @@ from homesentinel.adapters.base import (
     AuthError,
     BreakerState,
     BudgetExceeded,
-    CallRefused,
     CircuitOpen,
     HealthState,
     ProtocolError,
@@ -49,6 +48,7 @@ START = 1_800_000_000_000
 MINUTE = 60_000
 HOUR = 60 * MINUTE
 CANARY = "HSCANARY-5d0c7f0e-not-registered"
+FAILURES = {"auth": AuthError, "transient": TransientError, "protocol": ProtocolError}
 
 
 class VendorFake(Protocol):
@@ -57,6 +57,7 @@ class VendorFake(Protocol):
     contacts: list[int]  # when anything reached the vendor, in clock milliseconds
     logins: list[int]
     ignore_writes: bool  # accept a write and keep the old state
+    hide_writes: bool  # accept a write, and then give no read-back that could confirm it
     transport: httpx.AsyncBaseTransport | None  # None when the adapter does not use HTTP
 
     def fail_logins(self, kind: str | None, text: str = "") -> None:
@@ -77,6 +78,7 @@ class AdapterCase:
     settings: Any
     read: Callable[[Any], Awaitable[object]]
     write: Callable[[Any], Awaitable[WriteResult]] | None = None
+    has_login: bool = True  # False only for an integration that never logs in
     secrets: Mapping[str, str] = field(default_factory=dict)  # by Keychain item name
     required_secrets: tuple[str, ...] = ()  # by field
 
@@ -95,6 +97,7 @@ class Service:
         self.random = Random(7)  # noqa: S311
         self.adapter: Any = None
         self.runner: AdapterRunner
+        self.storage: SqlIntegrationStorage
         self._writer: Writer
         self._pool: ReadPool
 
@@ -107,8 +110,9 @@ class Service:
         self._writer = Writer(self.path, redact=self.redactor.event)
         self._writer.start()
         self._pool = ReadPool(self.path, size=1)
+        self.storage = SqlIntegrationStorage(self._writer, self._pool, self.clock)
         self.runner = AdapterRunner(
-            SqlIntegrationStorage(self._writer, self._pool, self.clock),
+            self.storage,
             self.redactor,
             self.secrets,
             clock=self.clock,
@@ -206,7 +210,7 @@ class AdapterContract:
     @pytest.mark.parametrize("kind", ["auth", "transient"])
     async def test_logins_stay_in_budget_across_restarts(self, service: Service, kind: str) -> None:
         budget = service.settings.login_budget_per_hour
-        if budget == 0:
+        if not service.case.has_login:
             pytest.skip("the integration has no login")
         # Only the budget may stop the logins here.
         await service.restart(
@@ -223,17 +227,18 @@ class AdapterContract:
     @pytest.mark.at("AT-PLAT-60")
     async def test_a_refused_login_makes_no_call(self, service: Service) -> None:
         await service.restart(login_budget_per_hour=0)
-        try:
+        if not service.case.has_login:
             await service.read()
-        except BudgetExceeded as error:
-            assert error.budget == "login"
-            assert service.fake.contacts == []
-        else:
-            assert service.fake.logins == []  # an adapter without a login
+            assert service.fake.logins == []
+            return
+        with pytest.raises(BudgetExceeded) as caught:
+            await service.read()
+        assert caught.value.budget == "login"
+        assert service.fake.contacts == []
 
     @pytest.mark.at("AT-PLAT-60")
     async def test_an_expired_session_gives_one_login(self, service: Service) -> None:
-        if service.settings.login_budget_per_hour == 0:
+        if not service.case.has_login:
             pytest.skip("the integration has no login")
         await service.read()
         service.fake.expire_session()
@@ -273,35 +278,45 @@ class AdapterContract:
         self, service: Service, caplog: pytest.LogCaptureFixture, target: str, kind: str
     ) -> None:
         caplog.set_level(logging.DEBUG)
+        logs_in = target == "fail_logins"
+        if logs_in and not service.case.has_login:
+            pytest.skip("the integration has no login")
         getattr(service.fake, target)(kind, CANARY)
         error = await service.poll()
-        if error is None:
-            pytest.skip("the integration has no login")
-        assert not isinstance(error, CallRefused)
+        # Otherwise nothing was tested: the vendor was not asked, or its answer was ignored.
+        assert type(error) is FAILURES[kind]
+        logins, contacts = len(service.fake.logins), len(service.fake.contacts)
+        assert logins == 1 if logs_in else contacts > logins
         assert any(record.name.startswith("homesentinel.adapters") for record in caplog.records)
         shown = "".join(traceback.format_exception(error))
         for text in (caplog.text, service.dump(), shown, repr(error)):
             assert CANARY not in text
 
     @pytest.mark.at("AT-PLAT-60")
-    async def test_a_write_without_effect_is_not_verified(self, service: Service) -> None:
+    @pytest.mark.parametrize(
+        ("mode", "status"),
+        [
+            (None, VerifyStatus.VERIFIED),
+            ("ignore_writes", VerifyStatus.FAILED),
+            ("hide_writes", VerifyStatus.UNVERIFIED),
+        ],
+    )
+    async def test_a_write_reports_its_read_back(
+        self, service: Service, mode: str | None, status: VerifyStatus
+    ) -> None:
         write = service.case.write
         if write is None:
             pytest.skip("the adapter has no write")
-
-        async def run() -> WriteResult:
-            return await service.runner.call(
-                service.name, "write", lambda: write(service.adapter), "write"
-            )
-
-        service.fake.ignore_writes = True
-        assert (await run()).status is not VerifyStatus.VERIFIED
-        service.fake.ignore_writes = False
-        assert (await run()).status is VerifyStatus.VERIFIED
+        if mode is not None:
+            setattr(service.fake, mode, True)
+        result = await service.runner.call(
+            service.name, "write", lambda: write(service.adapter), "write"
+        )
+        assert result.status is status
 
     @pytest.mark.at("AT-PLAT-60")
     async def test_auth_failures_lock_until_a_reset(self, service: Service) -> None:
-        if service.settings.login_budget_per_hour == 0:
+        if not service.case.has_login:
             pytest.skip("the integration has no login")
         await service.restart(max_failed_logins=1)
         service.fake.fail_logins("auth")
