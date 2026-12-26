@@ -7,12 +7,15 @@ from pathlib import Path
 import httpx
 import pytest
 
-from homesentinel.api.auth import FailureLimit
+from homesentinel.api.auth import AuthFailure, AuthMiddleware, FailureLimit, Tokens
+from homesentinel.api.errors import ApiError
 from homesentinel.config.loader import ConfigError, load_settings
+from homesentinel.config.schema import Settings
 from homesentinel.runtime.lifecycle import Hooks
-from homesentinel.runtime.peer import ListenerKind
+from homesentinel.runtime.peer import Connection, ListenerKind, PeerProblem
 from homesentinel.secrets.store import SecretStoreError
-from tests.service import AUTH, IDENTITY, OWNER, code, running_service, service_folder
+from homesentinel.timeutil import ManualClock
+from tests.service import AUTH, IDENTITY, NOW, OWNER, code, running_service, service_folder
 
 STATUS = "/api/v1/status"
 
@@ -120,6 +123,52 @@ async def test_a_refused_overlay_user_cannot_lock_the_owner_out(tmp_path: Path) 
         ]
         async with service.proxy(IDENTITY) as client:
             assert (await client.get(STATUS)).status_code == 200
+
+
+@pytest.mark.at("AT-PLAT-45")
+@pytest.mark.parametrize("listener", list(ListenerKind))
+@pytest.mark.parametrize("requests_each", [1, 12])
+async def test_many_processes_cannot_fill_the_audit_log(
+    listener: ListenerKind, requests_each: int
+) -> None:
+    """Each process has its own failure limit, but all share what a listener may audit."""
+    audited: list[AuthFailure] = []
+    clock = ManualClock(NOW)
+
+    async def audit(failure: AuthFailure) -> None:
+        audited.append(failure)
+
+    async def unused(*_: object) -> None:
+        raise AssertionError("the request must be refused")
+
+    middleware = AuthMiddleware(
+        unused, settings=Settings, tokens=Tokens(), clock=clock, audit=audit
+    )
+    port = 8765 if listener is ListenerKind.LOCAL else 8766
+
+    async def flood(first_pid: int) -> list[str]:
+        audited.clear()
+        for pid in range(first_pid, first_pid + 100):
+            for _ in range(requests_each):
+                scope = {
+                    "type": "http",
+                    "method": "GET",
+                    "path": STATUS,
+                    "headers": [(b"host", f"127.0.0.1:{port}".encode())],
+                    "state": {"connection": Connection(listener, pid)},
+                }
+                with pytest.raises(ApiError):
+                    await middleware(scope, unused, unused)
+        return [failure.reason for failure in audited]
+
+    local = listener is ListenerKind.LOCAL
+    reason = "no_token" if local else str(PeerProblem.UNKNOWN)
+    # On the local listener the first 10 of a minute, then one for each reason.
+    expected = [reason] * (11 if local else 1) + ["rate_limited"] * (requests_each > 10)
+    assert sorted(await flood(1)) == sorted(expected)
+    assert await flood(1000) == []  # still the same minute
+    clock.advance(60_000)
+    assert sorted(await flood(2000)) == sorted(expected)
 
 
 def test_the_limit_forgets_after_a_minute_and_when_the_clock_goes_back() -> None:

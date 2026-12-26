@@ -186,7 +186,9 @@ class AuthMiddleware:
         self._clock = clock
         self._audit = audit
         self._limit = FailureLimit()
-        self._audited: dict[tuple[object, ...], int] = {}
+        # When entries were last allowed: by reason, and one by one on the local listener.
+        self._audited: dict[tuple[ListenerKind, str], int] = {}
+        self._local_audited: list[int] = []
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         state = scope["state"]
@@ -277,25 +279,35 @@ class AuthMiddleware:
             )
         return Principal(PrincipalKind.OWNER_UI, f"ui:{name}")
 
+    def _may_audit(self, refused: _Refused, listener: ListenerKind, now: int) -> bool:
+        """Allow one entry a minute for each listener and reason.
+
+        On the local listener the first counted failures of a minute are allowed one by one, as
+        many as one source may have. Nothing here depends on the process: each new one has a
+        failure limit of its own.
+        """
+
+        def recent(at: int) -> bool:
+            return now - WINDOW_MS < at <= now
+
+        if listener is ListenerKind.LOCAL and refused.counts:
+            self._local_audited = [at for at in self._local_audited if recent(at)]
+            if len(self._local_audited) < self._settings().auth.failure_rate_per_min:
+                self._local_audited.append(now)
+                return True
+        key = (listener, refused.reason)
+        if key in self._audited and recent(self._audited[key]):
+            return False
+        self._audited[key] = now
+        return True
+
     async def _report(
         self, refused: _Refused, connection: Connection, principal: Principal
     ) -> None:
-        """Audit a refusal, at a rate that cannot fill the audit log, which is never pruned.
-
-        Each counted failure on the local listener is reported, as the rate limit bounds those.
-        Of the others one a minute is: per reason, and for the rate limit also per source.
-        """
+        """Audit a refusal, at a rate that cannot fill the audit log, which is never pruned."""
         now, listener = self._clock.now_ms(), connection.listener
-        if listener is ListenerKind.PROXY or not refused.counts:
-            key: tuple[object, ...] = (listener, refused.reason)
-            if refused.reason == "rate_limited":
-                key += (connection.pid,)
-            self._audited = {
-                known: at for known, at in self._audited.items() if now - WINDOW_MS < at <= now
-            }
-            if key in self._audited:
-                return
-            self._audited[key] = now
+        if not self._may_audit(refused, listener, now):
+            return
         failure = AuthFailure(
             at=now,
             listener=listener,
