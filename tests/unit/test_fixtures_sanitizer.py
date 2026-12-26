@@ -339,9 +339,9 @@ def test_an_address_under_a_name_is_replaced_once(redactor: Redactor) -> None:
      "mac 0"],
 )  # fmt: skip
 def test_long_input_takes_no_long_time(redactor: Redactor, part: str) -> None:
-    started = time.monotonic()
+    started = time.process_time()  # what other programs do does not count
     sanitizer(redactor).text(part * 20_000)
-    assert time.monotonic() - started < 5  # a pattern that backtracks needs minutes
+    assert time.process_time() - started < 5  # a pattern that backtracks needs minutes
 
 
 def test_names_in_prose_go_to_the_end_of_the_line(redactor: Redactor) -> None:
@@ -594,6 +594,99 @@ async def test_only_a_declared_route_keeps_a_part_that_is_also_a_name(redactor: 
 
 
 @pytest.mark.parametrize(
+    ("path", "route", "expected"),
+    [
+        ("/;stok=opaque-session/admin", "/;stok={value}/admin", "/;stok=REDACTED/admin"),
+        ("/;stok=v1-opaque-session/admin", "/;stok=v1-{value}/admin", "/;stok=REDACTED/admin"),
+        ("/x;auth=opaque-session/admin", "/x;auth={value}/admin", "/x;auth=REDACTED/admin"),
+        ("/Bearer opaque-session/admin", "/Bearer {value}/admin", "/Bearer REDACTED/admin"),
+        ("/x;hostname=opaque-session", "/x;hostname={value}", "/x;hostname=host-01"),
+        # A fixed part stays, even if it looks like an assignment.
+        ("/token:refresh/opaque.x", "/token:refresh/{hostname}", "/token:refresh/host-01"),
+    ],
+)
+async def test_the_name_in_a_route_does_not_decide_what_is_a_credential(
+    recorder: FixtureRecorder, path: str, route: str, expected: str
+) -> None:
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=Layout((route,)))
+    (file,) = await record_http(recorder, {path: {}})
+    assert json.loads(file.read_text())["request"]["path"] == expected
+    assert "opaque" not in file.name + file.read_text()
+
+
+@pytest.mark.parametrize("routes", [(), ("/devices/{hostname}",), ("/devices/{value}",)])
+@pytest.mark.parametrize("name", ["tv", "7"])
+async def test_a_short_device_name_in_a_path_is_replaced(
+    recorder: FixtureRecorder, routes: tuple[str, ...], name: str
+) -> None:
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=Layout(routes))
+    (file,) = await record_http(recorder, {f"/devices/{name}": {"hostname": name}})
+    saved = json.loads(file.read_text())
+    assert file.name == "001-get-host-01.json"
+    assert saved["meta"]["operation"] == "get-host-01"
+    assert saved["request"]["path"] == "/devices/host-01"
+    assert saved["response"]["json"] == {"hostname": "host-01"}
+
+
+async def test_a_short_device_name_beside_a_registered_value_is_replaced(
+    recorder: FixtureRecorder,
+) -> None:
+    recorder.redactor.register("deco/password", "late-secret-value")
+    path = "/tv/late-secret-value/state"
+    (file,) = await record_http(recorder, {path: {"hostname": "tv"}})
+    assert json.loads(file.read_text())["request"]["path"] == "/host-01/REDACTED/state"
+
+
+def test_a_short_device_name_is_replaced_as_a_whole_value_only(redactor: Redactor) -> None:
+    data = {"hostname": "tv", "selected": "tv", "note": "a tv set", "client_id": "1", "on": "1"}
+    assert clean(data, redactor) == {
+        "hostname": "host-01", "selected": "host-01", "note": "a tv set", "client_id": "id-1",
+        "on": "1",
+    }  # fmt: skip
+    with pytest.raises(FixtureError, match="LAYOUT"):
+        clean([{"hostname": "tv"}, {"tv": {"up": 1}}], redactor)
+
+
+@pytest.mark.parametrize("device", ["server", "interface", "clients", "version"])
+@pytest.mark.parametrize("nested", ["object", "list"])
+def test_a_device_in_a_map_is_no_context_for_what_is_under_it(
+    redactor: Redactor, device: str, nested: str
+) -> None:
+    item: Any = {"hostname": "officeprinter", "up": {"count": 1}}
+    data = {"neighbors": {device: [item] if nested == "list" else item}}
+    made = sanitizer(redactor, layout=Layout(maps_by_name=frozenset({"neighbors"})))
+    exchange = Exchange("x", {"command": "x", "params": {}}, {"json": data})
+    new: Any = {"hostname": "host-02", "up": {"count": 1}}
+    assert made.exchange(exchange)[0].response["json"] == {
+        "neighbors": {"host-01": [new] if nested == "list" else new}
+    }
+
+
+def test_a_secret_name_in_a_map_still_hides_its_value(redactor: Redactor) -> None:
+    made = sanitizer(redactor, layout=Layout(maps_by_name=frozenset({"neighbors"})))
+    data = {"neighbors": {"password": "plain", "token": {"a": "plain"}}}
+    exchange = Exchange("x", {"command": "x", "params": {}}, {"json": data})
+    assert "plain" not in json.dumps(made.exchange(exchange)[0].response)
+
+
+async def test_a_map_as_the_whole_answer_leaves_the_request_alone(
+    recorder: FixtureRecorder,
+) -> None:
+    layout = Layout(("/lookup",), maps_by_name=frozenset({"/lookup"}))
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=layout)
+    network = httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"officeprinter": {"up": True}})
+    )
+    async with httpx.AsyncClient(transport=RecordingTransport(network, recorder)) as client:
+        await client.post("http://192.0.2.254/lookup", json={"method": "list"})
+    recorder.save()
+    replay = ReplayTransport(load_scenario(recorder.folder))
+    async with httpx.AsyncClient(transport=replay) as client:
+        answer = await client.post("http://10.77.0.1/lookup", json={"method": "list"})
+    assert answer.json() == {"host-01": {"up": True}}
+
+
+@pytest.mark.parametrize(
     ("output", "expected"),
     [
         (
@@ -628,9 +721,9 @@ async def test_json_beside_a_quoted_value_of_several_lines(
 
 def test_mixed_output_takes_linear_time(redactor: Redactor) -> None:
     text = "a.b='x' c=\"y\" name='z'\n{\"up\":1}\n" * 8000
-    start = time.perf_counter()
+    start = time.process_time()
     assert sanitizer(redactor).text(text).count('{"up":1}') == 8000
-    assert time.perf_counter() - start < 5
+    assert time.process_time() - start < 5
 
 
 async def test_protocol_names_with_a_hyphen_survive(recorder: FixtureRecorder) -> None:

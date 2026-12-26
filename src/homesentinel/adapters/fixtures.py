@@ -158,7 +158,7 @@ class Layout:
     braces is sanitized like a field of that name. The first route that matches counts.
     ``fields`` are names of fields in JSON, forms and queries.
     ``maps_by_name`` are the fields whose object has names of devices as its keys. A command or a
-    route in it says that of the whole answer.
+    route in it says that of the whole answer, and nothing of the request.
     """
 
     routes: Sequence[str] = ()
@@ -203,6 +203,7 @@ class Sanitizer:
         self._known_macs: set[str] = set()  # real ones, as bare digits
         self._placeholders: dict[tuple[str, str], int] = {}
         self._names: dict[str, str] = {}  # what to replace wherever it stands
+        self._whole_names: dict[str, str] = {}  # the same and shorter ones, for a whole value
         self._outside: dict[tuple[str, str], str] = {}
         router = ipaddress.IPv4Address(gateway)
         self._hosts = {
@@ -220,10 +221,12 @@ class Sanitizer:
         what = exchange.request.get("command") or self._route(exchange.request.get("path", ""))
         self._whole_is_map = what in self._layout.maps_by_name
         request = {key: self._part(key, item) for key, item in exchange.request.items()}
-        response = {key: self._part(key, item) for key, item in exchange.response.items()}
+        response = {
+            key: self._part(key, item, answer=True) for key, item in exchange.response.items()
+        }
         return Exchange(exchange.operation, request, response), sorted(self._macs)
 
-    def _part(self, name: str, value: Any) -> object:
+    def _part(self, name: str, value: Any, *, answer: bool = False) -> object:
         """Sanitize one part of an exchange. The names of the parts are the file format."""
         if name in ("method", "command"):  # words of the protocol, which a replay looks up
             if not _PROTOCOL_WORD.fullmatch(value):
@@ -235,7 +238,7 @@ class Sanitizer:
             return self._mapping(value, name, fields=True)
         if name in ("query", "form"):
             return self._mapping(value, name)
-        if self._whole_is_map and name in ("json", "stdout"):
+        if answer and self._whole_is_map and name in ("json", "stdout"):
             parsed = (value,) if name == "json" else _json_container(value)
             if parsed and isinstance(parsed[0], Mapping):
                 clean = self._mapping(parsed[0], name, by_name=True)
@@ -307,6 +310,8 @@ class Sanitizer:
         if isinstance(value, str):
             if "version" in simple or "firmware" in simple:
                 return self._redacted(value)  # 1.2.3.4 is no address here
+            if value in self._whole_names and not value.isdigit():  # a number can be a count
+                return self._whole_names[value]
             return self.text(value)
         clean = self._redactor.fixture(value)
         return value if clean == value else REDACTED
@@ -326,9 +331,12 @@ class Sanitizer:
             new = new or self._key(str(key), known=fields or by_name)
             if new in clean:
                 raise FixtureError("two names became the same one")
+            denied = self._is_denied(str(key))
             # Whatever stands under a denied name goes, whatever its shape.
-            if isinstance(item, Mapping | list | tuple) and item and self._is_denied(str(key)):
+            if isinstance(item, Mapping | list | tuple) and item and denied:
                 clean[new] = REDACTED
+            elif by_name and not denied:  # the name of a device says nothing about the data
+                clean[new] = self._value(item, "")
             else:
                 clean[new] = self._value(item, str(key), name)
         return clean
@@ -342,7 +350,8 @@ class Sanitizer:
             or _simple(key) in _KNOWN_FIELDS | self._denied
             or _is_address(key)
         )
-        if not known and self._without_names(key) != key:
+        is_name = key in self._whole_names and not key.isdigit()  # a number can be an index
+        if not known and (is_name or self._without_names(key) != key):
             # Nothing here tells a field from a device. A guess would publish the name of a
             # device, or change the format so that no replay works.
             raise FixtureError(
@@ -424,8 +433,10 @@ class Sanitizer:
         if kind == "section":  # which allows no other punctuation
             return f"section_{number}"
         new = f"{kind}-{number:02}" if kind == "host" else f"{kind}-{number}"
-        if len(value) >= 3 and kind in ("host", "ssid", "user", "id"):
-            self._names.setdefault(value, new)
+        if kind in ("host", "ssid", "user", "id"):
+            self._whole_names.setdefault(value, new)
+            if len(value) >= 3:  # a shorter one is part of too many texts
+                self._names.setdefault(value, new)
         return new
 
     def _number(self, kind: str, value: str) -> int:
@@ -445,21 +456,38 @@ class Sanitizer:
         """Sanitize a path. Only a declared route tells which of its parts are fixed."""
         for route, shape in self._routes:
             if match := shape.fullmatch(path):
-                parts = re.split(r"\{(\w+)\}", route)  # every second one is a name
-                parts[1::2] = [
-                    str(self._value(value, name))
-                    for name, value in zip(parts[1::2], match.groups(), strict=True)
-                ]
-                clean = "".join(parts)
+                values = iter(match.groups())
+                # No value has a slash, so the parts of the route are those of the path.
+                clean = "/".join(self._route_part(part, values) for part in route.split("/"))
                 if _ACCOUNT_MARKER not in str(self._redactor.fixture(clean)):
                     return clean
                 break
         whole = str(self._redactor.fixture(path))
         if _ACCOUNT_MARKER in whole:
-            return self._plain(_MARKER.sub(REDACTED, whole))
+            parts = _MARKER.sub(REDACTED, whole).split("/")
+            return self._plain("/".join(self._whole_names.get(part, part) for part in parts))
         path = self._without_names(path, [name for name in self._names if "/" in name])
         # The parts go one by one, or a ``;stok=`` would take all that follow.
-        return "/".join(self.text(part) for part in path.split("/"))
+        return "/".join(self._whole_names.get(part) or self.text(part) for part in path.split("/"))
+
+    def _route_part(self, part: str, values: Iterator[str]) -> str:
+        """Sanitize one part of a declared route, with the next values in its braces."""
+        pieces = re.split(r"\{(\w+)\}", part)  # every second one is a name
+        if len(pieces) == 1:
+            return part
+        for index in range(1, len(pieces), 2):
+            name, value = pieces[index], next(values)
+            if self._kind(name) is None and not self._is_denied(name):
+                # The name in the braces says nothing, but one before them can: `;host={value}`.
+                found = [*_ASSIGNMENT.finditer(pieces[index - 1])]
+                if found and found[-1].end() == len(pieces[index - 1]):
+                    name = found[-1]["name"]
+                elif value in self._whole_names:
+                    pieces[index] = self._whole_names[value]
+                    continue
+            pieces[index] = str(self._value(value, name))
+        # No name in braces is trusted to tell every credential.
+        return self._assignments(self._redacted("".join(pieces)), only_denied=True)
 
     def _lease(self, match: re.Match[str]) -> str:
         if not _is_address(match["ip"]):
@@ -481,14 +509,14 @@ class Sanitizer:
             return match[0]
         return f"{match['package']}.section_{self._number('section', section)}"
 
-    def _assignments(self, text: str) -> str:
+    def _assignments(self, text: str, *, only_denied: bool = False) -> str:
         """Replace the value of each name in the text that says what its value is."""
         pieces, position = [], 0
         while match := _ASSIGNMENT.search(text, position):
             pieces.append(text[position : match.end()])
             position = match.end()
             denied, kind = self._meaning(match)
-            if denied or kind is not None:
+            if denied or (kind is not None and not only_denied):
                 value, position = self._assigned(text, position, match["separator"], denied, kind)
                 pieces.append(value)
                 continue

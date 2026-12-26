@@ -46,6 +46,8 @@ Golden sets of the detectors (`insights/`) and the inputs of the migration tests
 
 A value has one replacement within a recording. The numbers of placeholders can differ between two recordings.
 
+A name of one or two characters is replaced where it is a whole value or a whole part of a path, but not inside other text, so look for such names yourself. A name of digits only is replaced in fields for names, in paths and, from three digits on, in text.
+
 A device can be called like a word of the protocol. Its name is replaced everywhere, also in paths and file names, except where the adapter module declares the word in `LAYOUT`:
 
 ```python
@@ -56,7 +58,7 @@ LAYOUT = Layout(
 )
 ```
 
-A command or a route in `maps_by_name` says that the whole answer is such an object. The names of headers and of command parameters always stay. If any other key is also the name of a device, nothing is saved until `LAYOUT` says what the key is.
+A command or a route in `maps_by_name` says that the whole answer is such an object; the request is sanitized as usual. The names of headers and of command parameters always stay. If any other key is also the name of a device, nothing is saved until `LAYOUT` says what the key is.
 
 ## Recording
 

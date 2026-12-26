@@ -1,5 +1,6 @@
 """The adapter registry (spec 3.2 step 10 and 4.6)."""
 
+import re
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import closing
@@ -52,8 +53,35 @@ class TestPlanted(AdapterContract):
 SHARED = {name for name in dir(AdapterContract) if name.startswith("test_")}
 
 
+def ci_markers() -> str:
+    """Return the marker expression of the python job, which runs the contract tests."""
+    job = (ROOT / "tools/ci.sh").read_text().split("job_python() {")[1].split("\n}")[0]
+    (expression,) = re.findall(r'run_pytest -m "([^"]+)"', job)
+    return str(expression)
+
+
+def selected_in_ci(items: list[pytest.Item], session: pytest.Session) -> list[pytest.Item]:
+    """Return the items that the hooks of pytest and of this suite leave with the options of CI.
+
+    The options of the current run do not count, or ``-k`` would hide the tests of an adapter.
+    """
+    config, plugins = session.config, session.config.pluginmanager
+    # These work on the tests of the current run, and one of them would save the names of ours.
+    stateful = [plugins.get_plugin(name) for name in ("lfplugin", "nfplugin", "stepwiseplugin")]
+    modify = plugins.subset_hook_caller(
+        "pytest_collection_modifyitems", [plugin for plugin in stateful if plugin]
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(config.option, "markexpr", ci_markers())
+        patch.setattr(config.option, "keyword", "")
+        patch.setattr(config.option, "deselect", None)
+        patch.setattr(config.hook, "pytest_deselected", lambda items: None)  # not in the summary
+        modify(session=session, config=config, items=items)
+    return items
+
+
 def has_contract_tests(path: Path, session: pytest.Session) -> bool:
-    """Tell whether pytest itself collects all shared cases from this module, and runs them."""
+    """Tell whether pytest itself collects all shared cases from this module, and CI runs them."""
     if not path.is_file():
         return False
 
@@ -66,9 +94,11 @@ def has_contract_tests(path: Path, session: pytest.Session) -> bool:
 
     found: dict[type, set[str]] = {}
     try:
-        for item in functions(pytest.Module.from_parent(session, path=path)):
+        module = pytest.Module.from_parent(session, path=path)
+        for item in selected_in_ci([*functions(module)], session):
             if (
-                item.cls is not None
+                isinstance(item, pytest.Function)
+                and item.cls is not None
                 and issubclass(item.cls, AdapterContract)
                 and "case" in item._fixtureinfo.name2fixturedefs
                 and not any(item.get_closest_marker(name) for name in ("skip", "skipif", "xfail"))
@@ -215,6 +245,9 @@ HEAD = "class TestPlanted(AdapterContract):\n"
         (CONTRACT.replace(HEAD, HEAD + "    def __init__(self): ...\n"), False),
         (CONTRACT.replace(HEAD, HEAD + f"    {min(SHARED)} = None\n"), False),
         (CONTRACT + "\npytestmark = pytest.mark.skip", False),
+        (CONTRACT + "\npytestmark = pytest.mark.live", False),
+        (CONTRACT + "\npytestmark = pytest.mark.macos", False),
+        (CONTRACT + "\npytestmark = pytest.mark.slow", True),
         (CONTRACT + "\npytest.skip('no', allow_module_level=True)", False),
         (CONTRACT.replace("fixture", "fixture(params=[])"), False),
         (CONTRACT + "\nraise ValueError", False),
