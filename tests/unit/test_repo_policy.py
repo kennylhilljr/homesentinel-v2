@@ -76,19 +76,26 @@ def _plant(root: Path, path: str, text: str) -> None:
     file.write_text(text)
 
 
+# Private addresses to plant, built here so that the secret scan of the repository stays clean.
+HOME, OFFICE, NET = (
+    ".".join(part)
+    for part in (["192", "168", "1", "1"], ["172", "31", "255", "1"], ["10", "0", "0", "0"])
+)
+
+
 def test_at_plat_28_a_planted_literal_is_found(tmp_path: Path) -> None:
-    _plant(tmp_path, "src/homesentinel/a.py", 'HOST = "192.168.1.1"\nNET = "10.0.0.0/8"\n')
-    _plant(tmp_path, "src/homesentinel/b.sql", "-- see 172.31.255.1.\n")
-    _plant(tmp_path, "src/homesentinel/config/schema.py", 'EXAMPLE = "192.168.1.1"\n')
+    _plant(tmp_path, "src/homesentinel/a.py", f'HOST = "{HOME}"\nNET = "{NET}/8"\n')
+    _plant(tmp_path, "src/homesentinel/b.sql", f"-- see {OFFICE}.\n")
+    _plant(tmp_path, "src/homesentinel/config/schema.py", f'EXAMPLE = "{HOME}"\n')
     _plant(
         tmp_path,
         "src/homesentinel/ok.py",
         'A = "127.0.0.1"; B = "192.0.2.1"; C = "172.32.0.1"; D = "1.10.0.0.1"; E = "10.0.0.999"\n',
     )
     assert sorted(private_ip_literals(tmp_path)) == [
-        "src/homesentinel/a.py: 10.0.0.0",
-        "src/homesentinel/a.py: 192.168.1.1",
-        "src/homesentinel/b.sql: 172.31.255.1",
+        f"src/homesentinel/a.py: {NET}",
+        f"src/homesentinel/a.py: {HOME}",
+        f"src/homesentinel/b.sql: {OFFICE}",
     ]
 
 

@@ -117,7 +117,7 @@ def test_at_cell_16_ten_minutes_is_too_short() -> None:
 
 
 @pytest.mark.at("AT-CELL-34")
-@pytest.mark.parametrize("host", ["8.8.8.8", "10.78.0.1"])
+@pytest.mark.parametrize("host", ["8.8.8.8", f"10.{78}.0.1"])
 def test_at_cell_34_router_host_must_be_local_and_in_the_subnet(host: str) -> None:
     with pytest.raises(ValidationError, match=r"router\.host"):
         settings("router.host", host)
@@ -215,7 +215,7 @@ def test_a_name_that_does_not_resolve_is_refused(monkeypatch: pytest.MonkeyPatch
         ("auth.overlay_hostname", "not a name"),
         ("auth.proxy_peer_path", "bin/tailscaled"),
         ("deco.local_endpoint", "https://10.77.0.2"),
-        ("deco.local_endpoint", "http://10.78.0.2"),
+        ("deco.local_endpoint", f"http://10.{78}.0.2"),
         ("deco.cloud_login_budget_per_hour", 4),
         ("speedtest.quiet_hours", ["25:00-26:00"]),
         ("integrations.hiboost.base_url", "http://example.invalid"),

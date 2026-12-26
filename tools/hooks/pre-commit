@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Refuses a commit that would add a secret or private network data (NFR-2.63).
+# Install it with: git config core.hooksPath tools/hooks
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+if [ -x .venv/bin/python ]; then
+  python=(.venv/bin/python)
+elif command -v uv >/dev/null; then
+  python=(uv run --no-project python)
+else
+  echo "pre-commit: neither .venv nor uv was found, so the secret scan cannot run" >&2
+  exit 1
+fi
+
+if ! "${python[@]}" tools/scan_secrets.py --staged; then
+  echo "pre-commit: commit refused; see the lines above" >&2
+  exit 1
+fi
