@@ -60,6 +60,8 @@ LAYOUT = Layout(
 
 A command or a route in `maps_by_name` says that the whole answer is such an object; the request is sanitized as usual. The names of headers and of command parameters always stay. If any other key is also the name of a device, nothing is saved until `LAYOUT` says what the key is.
 
+A part of a path becomes `REDACTED` as a whole if a registered secret goes on in the next part, or has some of the fixed text of the route in it, or if the route fits the part in more than one way. The slashes stay, so that a replay finds the path. If a route such as `/{hostname}-{a}` fits in more than one way and one of its values is a name, nothing is saved.
+
 ## Recording
 
 Only on the owner's Mac, with the service stopped, and never in CI:

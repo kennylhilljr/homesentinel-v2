@@ -649,7 +649,7 @@ async def test_a_registered_value_in_a_path_does_not_hide_another_credential(
     path = f"/late-secret/value/x;{name}=opaque-session" + ("" if last else "/admin")
     (file,) = await record_http(recorder, {path: {}})
     saved = json.loads(file.read_text())["request"]["path"]
-    assert saved == f"/REDACTED/x;{name}=REDACTED" + ("" if last else "/admin")
+    assert saved == f"/REDACTED/REDACTED/x;{name}=REDACTED" + ("" if last else "/admin")
     shown = file.name + file.read_text()
     assert "opaque" not in shown and "late-secret" not in shown
 
@@ -657,18 +657,22 @@ async def test_a_registered_value_in_a_path_does_not_hide_another_credential(
 @pytest.mark.parametrize(
     ("path", "route", "expected"),
     [
-        ("/SECRET/opaque-1", "/{a}/{b}/{auth}", "/REDACTED/REDACTED"),
-        ("/SECRET/opaque-1", "/{a}/{b}/{psk}", "/REDACTED/REDACTED"),
-        ("/opaque-1/SECRET/state", "/{auth}/{a}/{b}/state", "/REDACTED/REDACTED/state"),
-        ("/SECRET/x/SECRET/opaque-1", "/{a}/{b}/x/{c}/{d}/{key}", "/REDACTED/x/REDACTED/REDACTED"),
+        ("/SECRET/opaque-1", "/{a}/{b}/{auth}", "/REDACTED/REDACTED/REDACTED"),
+        ("/SECRET/opaque-1", "/{a}/{b}/{psk}", "/REDACTED/REDACTED/REDACTED"),
+        ("/opaque-1/SECRET/state", "/{auth}/{a}/{b}/state", "/REDACTED/REDACTED/REDACTED/state"),
+        (
+            "/SECRET/x/SECRET/opaque-1",
+            "/{a}/{b}/x/{c}/{d}/{key}",
+            "/REDACTED/REDACTED/x/REDACTED/REDACTED/REDACTED",
+        ),
         # Both in one part.
-        ("/x/opaque-1SECRET", "/x/{auth}/{a}", "/x/REDACTED"),
-        ("/x/SECRETopaque-1", "/x/{a}/{auth}", "/x/REDACTED"),
+        ("/x/opaque-1SECRET", "/x/{auth}/{a}", "/x/REDACTED/REDACTED"),
+        ("/x/SECRETopaque-1", "/x/{a}/{auth}", "/x/REDACTED/REDACTED"),
         ("/x/opaque-1 other-secret", "/x/{auth}", "/x/REDACTED"),
         # What is done to one part must not leave the other half of the value.
-        ("/SECRET/state", "/{hostname}/{a}/state", "/REDACTED/state"),
-        ("/x;auth=SECRET/state", "/x;auth={a}/{b}/state", "/REDACTED/state"),
-        ("/x;stok=opaque-1SECRET1/state", "/other", "/x;stok=REDACTED/state"),
+        ("/SECRET/state", "/{hostname}/{a}/state", "/REDACTED/REDACTED/state"),
+        ("/x;auth=SECRET/state", "/x;auth={a}/{b}/state", "/REDACTED/REDACTED/state"),
+        ("/x;stok=opaque-1SECRET1/state", "/other", "/REDACTED/REDACTED/state"),
         # A registered value can also be in a fixed part.
         ("/other-secret/tv", "/other-secret/{hostname}", "/REDACTED/host-01"),
         ("/x;id=other-secret/tv", "/x;id={a}/{hostname}", "/x;id=REDACTED/host-01"),
@@ -685,6 +689,95 @@ async def test_a_route_and_registered_values_work_together(
     shown = file.name + file.read_text()
     for real in ("opaque", "late-", "tail-", "other-"):
         assert real not in shown
+
+
+@pytest.mark.parametrize(
+    ("path", "route", "secret", "expected"),
+    [
+        # The registered value has the fixed "-" in it, so without it the route fits elsewhere.
+        ("/opaque-session-latevalue", "/{auth}-{a}", "-latevalue", "/REDACTED"),
+        ("/opaque-late-value", "/{auth}-{a}", "late-value", "/REDACTED"),
+        ("/late-value-opaque-session", "/{a}-{auth}", "late-value", "/REDACTED"),
+        ("/opaque.session-latevalue", "/{auth}-{a}", "session-late", "/REDACTED"),
+        # Nothing is registered here, but the route fits in two ways.
+        ("/one-opaque-session", "/{a}-{auth}", "late-value", "/REDACTED"),
+        # Here everything is certain, and what is fixed stays.
+        ("/v1.latevalue-opaque", "/v1.{a}-{auth}", "latevalue", "/v1.REDACTED-REDACTED"),
+    ],
+)
+async def test_a_registered_value_does_not_move_the_values_of_a_route(
+    recorder: FixtureRecorder, path: str, route: str, secret: str, expected: str
+) -> None:
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=Layout((route,)))
+    recorder.redactor.register("router/host-key", secret)
+    (file,) = await record_http(recorder, {path: {}})
+    assert json.loads(file.read_text())["request"]["path"] == expected
+    shown = file.name + file.read_text()
+    for real in ("opaque", "session", "late", "value"):
+        assert real not in shown
+
+
+async def test_a_name_that_a_route_does_not_tell_for_certain_is_refused(
+    recorder: FixtureRecorder,
+) -> None:
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=Layout(("/{hostname}-{a}",)))
+    with pytest.raises(FixtureError, match="more than one way") as error:
+        await record_http(recorder, {"/office-printer-1": {"note": "office"}})
+    assert "office" not in str(error.value)
+    assert not recorder.folder.exists()
+
+
+@pytest.mark.parametrize(
+    ("path", "route"),
+    [
+        ("/officeprinter;id=late-secret/tail-value", "/{hostname};id={a}/{b}"),
+        ("/late-secret/tail-value;officeprinter", "/{a}/{b};{hostname}"),
+        ("/x;host=officeprinter;id=late-secret/tail-value", "/x;host={a};id={b}/{c}"),
+        ("/x;hostname=officeprinter;id=late-secret/tail-value", "/other"),
+        # A part that goes because of a registered value in what is fixed.
+        ("/other-secret;officeprinter", "/other-secret;{hostname}"),
+    ],
+)
+async def test_a_name_is_learned_from_a_part_that_goes(
+    recorder: FixtureRecorder, path: str, route: str
+) -> None:
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=Layout((route,)))
+    recorder.redactor.register("router/host-key", "late-secret/tail-value")
+    recorder.redactor.register("router/other", "other-secret")
+    answer = {"note": "officeprinter", "more": "late-secret and tail-value"}
+    (file,) = await record_http(recorder, {path: answer})
+    # Half of a registered value is no name, so it is not replaced as one.
+    assert json.loads(file.read_text())["response"]["json"] == answer | {"note": "host-01"}
+    assert "officeprinter" not in file.name + file.read_text()
+
+
+async def test_an_address_in_a_part_that_goes_is_known_but_not_listed(
+    recorder: FixtureRecorder,
+) -> None:
+    layout = Layout(("/{mac};id={a}/{b}",))
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=layout)
+    recorder.redactor.register("router/host-key", "late-secret/tail-value")
+    bare = MAC.replace(":", "")
+    paths = {f"/{MAC};id=late-secret/tail-value": {}, "/list": {"note": bare}}
+    first, second = await record_http(recorder, paths)
+    assert "macs" not in json.loads(first.read_text())["meta"]
+    assert bare not in second.read_text()
+
+
+@pytest.mark.parametrize("routes", [(), ("/{a}/{b}/{auth}",)])
+async def test_a_path_with_a_slash_in_a_registered_value_is_replayed(
+    recorder: FixtureRecorder, routes: tuple[str, ...]
+) -> None:
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=Layout(routes))
+    recorder.redactor.register("router/host-key", "late-secret/tail-value")
+    last = "opaque-1" if routes else "state"
+    await record_http(recorder, {f"/late-secret/tail-value/{last}": {"up": 1}})
+    transport = ReplayTransport(load_scenario(recorder.folder))
+    async with httpx.AsyncClient(transport=transport, base_url="http://10.77.0.1") as client:
+        sent = "another-session" if routes else "state"
+        assert (await client.get(f"/fake/value/{sent}")).json() == {"up": 1}
+        with pytest.raises(FixtureError):
+            await client.get(f"/fake/{sent}")
 
 
 async def test_a_number_that_is_also_a_name_can_be_declared_as_an_index(

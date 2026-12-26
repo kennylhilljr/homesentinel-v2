@@ -12,6 +12,7 @@ import re
 from base64 import b64decode, b64encode
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode
@@ -166,9 +167,9 @@ class Layout:
     maps_by_name: frozenset[str] = frozenset()
 
 
-def _route_pattern(route: str) -> re.Pattern[str]:
+def _route_pattern(route: str, value: str = "([^/]+)") -> re.Pattern[str]:
     parts = re.split(r"\{\w+\}", route)
-    return re.compile("([^/]+)".join(re.escape(part) for part in parts))
+    return re.compile(value.join(re.escape(part) for part in parts))
 
 
 class Sanitizer:
@@ -455,52 +456,96 @@ class Sanitizer:
     def _path(self, path: str) -> str:
         """Sanitize a path. Only a declared route tells which of its parts are fixed.
 
-        Registered values go first, while the path is still as it was sent. After any other change
-        half of one could be left, which nothing recognizes.
+        Registered values are found in the path as it was sent. After any change half of one could
+        be left, which nothing recognizes. A part that shares one with the next part goes as a
+        whole, but its slash stays, because a replay compares the parts one by one.
         """
         spans = self._redactor.registered_spans(path)
         route = self._route(path)
-        if route is None:
-            path = _without_spans(path, 0, len(path), spans)
-            path = self._without_names(path, [name for name in self._names if "/" in name])
-            # The parts go one by one, or a ``;stok=`` would take all that follow.
-            parts = path.split("/")
-            return "/".join(self._whole_names.get(part) or self.text(part) for part in parts)
+        shapes = route.split("/") if route is not None else None
         clean: list[str] = []
-        position, joined = 0, False
+        start = 0
         # No value in braces has a slash, so the parts of the route are those of the path.
-        for shape, part in zip(route.split("/"), path.split("/"), strict=True):
-            end = position + len(part)
-            joins_next = any(start <= end < stop for start, stop in spans)
-            if joined or joins_next:  # a registered value has the slash beside this part
-                if not joined:
-                    clean.append(REDACTED)
+        for index, part in enumerate(path.split("/")):
+            end = start + len(part)
+            shared = any(first < start <= last or first <= end < last for first, last in spans)
+            inside = _inside(spans, start, end)
+            if shapes is not None:
+                clean.append(self._route_part(shapes[index], part, inside, shared=shared))
+            elif shared:
+                self._learn(partial(self.text, _without_spans(part, inside)))
+                clean.append(REDACTED)
             else:
-                clean.append(self._route_part(shape, _without_spans(path, position, end, spans)))
-            position, joined = end + 1, joins_next
-        return "/".join(clean)
+                clean.append(_without_spans(part, inside))
+            start = end + 1
+        path = "/".join(clean)
+        if shapes is not None:
+            return path
+        path = self._without_names(path, [name for name in self._names if "/" in name])
+        # The parts go one by one, or a ``;stok=`` would take all that follow.
+        return "/".join(self._whole_names.get(part) or self.text(part) for part in path.split("/"))
 
-    def _route_part(self, shape: str, part: str) -> str:
-        """Sanitize a part of a path that has this shape in the declared route."""
+    def _learn(self, sanitize: Callable[[], object]) -> None:
+        """Sanitize something only for the names in it. Its result is not in the file."""
+        macs = set(self._macs)
+        sanitize()
+        self._macs = macs
+
+    def _route_part(
+        self, shape: str, part: str, spans: Sequence[tuple[int, int]], *, shared: bool
+    ) -> str:
+        """Sanitize a part of a path that has this shape in the declared route.
+
+        ``spans`` tell where registered values stand in it. With ``shared`` one of them goes on in
+        the part beside it.
+        """
         pieces = re.split(r"\{(\w+)\}", shape)  # every second one is a name
-        if len(pieces) == 1:
-            return part
         match = _route_pattern(shape).fullmatch(part)
-        if match is None:  # a registered value was in what is fixed
+        if match is None:  # impossible, since the whole route matched
+            raise FixtureError("a path does not fit its route")
+        names = [self._name_in_route(pieces, index) for index in range(1, len(pieces), 2)]
+        captures = [match.span(number) for number in range(1, len(names) + 1)]
+        # The first value is as long as possible in one match and as short as possible in the
+        # other, and so on. If they agree, there is no other way to divide the part.
+        shortest = _route_pattern(shape, "([^/]+?)").fullmatch(part)
+        ambiguous = shortest is None or shortest.groups() != match.groups()
+        if ambiguous and any(self._kind(name) and not self._is_denied(name) for name in names):
+            raise FixtureError(
+                "a part of a path fits its route in more than one way, so the name in it is not"
+                " certain"
+            )
+
+        def sanitize() -> None:
+            for index, name, (start, end) in zip(
+                range(1, len(pieces), 2), names, captures, strict=True
+            ):
+                inside = _inside(spans, start, end)
+                value = _without_spans(part[start:end], inside)
+                known = None if self._kind(name) or self._is_denied(name) else value
+                pieces[index] = self._whole_names.get(known or "") or str(self._value(value, name))
+
+        # Every registered value must be in one value of the route, or its other half would stay.
+        contained = all(
+            any(start <= first and last <= end for start, end in captures) for first, last in spans
+        )
+        if shared or ambiguous or not contained:
+            self._learn(sanitize)
             return REDACTED
-        for index, value in zip(range(1, len(pieces), 2), match.groups(), strict=True):
-            name = pieces[index]
-            if self._kind(name) is None and not self._is_denied(name):
-                # The name in the braces says nothing, but one before them can: `;host={value}`.
-                found = [*_ASSIGNMENT.finditer(pieces[index - 1])]
-                if found and found[-1].end() == len(pieces[index - 1]):
-                    name = found[-1]["name"]
-                elif value in self._whole_names:
-                    pieces[index] = self._whole_names[value]
-                    continue
-            pieces[index] = str(self._value(value, name))
+        if not names:
+            return part
+        sanitize()
         # No name in braces is trusted to tell every credential.
         return self._assignments(self._redacted("".join(pieces)), only_denied=True)
+
+    def _name_in_route(self, pieces: Sequence[str], index: int) -> str:
+        """Return the name of the value in these braces."""
+        name = pieces[index]
+        if self._kind(name) is None and not self._is_denied(name):
+            # The name in the braces says nothing, but one before them can: `;host={value}`.
+            found = [*_ASSIGNMENT.finditer(pieces[index - 1])]
+            if found and found[-1].end() == len(pieces[index - 1]):
+                return found[-1]["name"]
+        return name
 
     def _lease(self, match: re.Match[str]) -> str:
         if not _is_address(match["ip"]):
@@ -691,14 +736,22 @@ class Sanitizer:
         return f"2001:db8::{self._number('ipv6', str(address)):x}"
 
 
-def _without_spans(text: str, start: int, end: int, spans: Sequence[tuple[int, int]]) -> str:
-    """Return this part of the text, with a replacement for each span in it."""
-    pieces = []
+def _inside(spans: Sequence[tuple[int, int]], start: int, end: int) -> list[tuple[int, int]]:
+    """Return what these spans cover between start and end, counted from start."""
+    return [
+        (max(first, start) - start, min(last, end) - start)
+        for first, last in spans
+        if first < end and last > start
+    ]
+
+
+def _without_spans(text: str, spans: Sequence[tuple[int, int]]) -> str:
+    """Return the text with a replacement for each span in it."""
+    pieces, position = [], 0
     for first, last in spans:
-        if start <= first and last <= end:
-            pieces += [text[start:first], REDACTED]
-            start = last
-    return "".join([*pieces, text[start:end]])
+        pieces += [text[position:first], REDACTED]
+        position = last
+    return "".join([*pieces, text[position:]])
 
 
 def _end(shape: re.Pattern[str], text: str, position: int) -> int:
