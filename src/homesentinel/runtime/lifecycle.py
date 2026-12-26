@@ -39,7 +39,8 @@ from homesentinel.db.repos.alerts import raise_alert
 from homesentinel.db.repos.integrations import SqlIntegrationStorage
 from homesentinel.db.repos.secret_refs import Presence, update_presence
 from homesentinel.db.repos.settings import read_overrides
-from homesentinel.db.writer import PendingEvent, Publish, WriteOp, Writer, WriteResult
+from homesentinel.db.writer import CommittedEvent, Publish, WriteOp, Writer, WriteResult
+from homesentinel.domain.events import EventBus, new_event
 from homesentinel.runtime import lockfile
 from homesentinel.runtime.app import start_listeners
 from homesentinel.runtime.jobs import TailscaleRunner, no_tailscale, register_jobs, run_tailscale
@@ -134,6 +135,7 @@ class Context:
     loaded: LoadedSettings | None = None
     writer: Writer | None = None
     reads: ReadPool | None = None
+    bus: EventBus | None = None
     secrets: SecretStore | None = None
     adapters: AdapterRunner | None = None
     scheduler: Scheduler | None = None
@@ -190,6 +192,8 @@ async def _reload_tokens(context: Context) -> None:
         _log.info("sighup_ignored")
         return
     await _load_tokens(context)
+    if context.bus is not None:
+        context.bus.revoke()  # a stream that an old token opened ends too (spec 8.2)
     _log.info("tokens_reloaded")
 
 
@@ -413,6 +417,8 @@ class Lifecycle:
                 min(CANCEL_LIMIT_S, left(_ADAPTERS_S + _MARGIN_S)),
             )
             context.scheduler = None
+        if context.bus is not None:
+            context.bus.close()  # the streams end; their clients resume later
         if self._listeners is not None:
             await self._close([self._listeners], min(_STREAMS_S, left(_ADAPTERS_S)))
             self._listeners = None
@@ -609,7 +615,15 @@ class Lifecycle:
     async def _start_writer(self, loaded: LoadedSettings) -> None:
         context = self.context
         path = context.home / "data" / "homesentinel.db"
-        writer = Writer(path, publish=self._options.hooks.publish, redact=context.redactor.event)
+        bus = context.bus = EventBus()
+        also = self._options.hooks.publish
+
+        def publish(events: Sequence[CommittedEvent]) -> None:  # on the writer thread
+            bus.publish(events)
+            if also is not None:
+                also(events)
+
+        writer = Writer(path, publish=publish, redact=context.redactor.event)
 
         def start() -> None:  # on a worker thread: it can wait for a lock of SQLite
             writer.start()
@@ -698,14 +712,7 @@ class Lifecycle:
         now = self.context.clock.now_ms()
 
         def op(conn: sqlite3.Connection) -> WriteResult[None]:
-            event = PendingEvent(
-                type=kind,
-                occurred_at=now,
-                severity="info",
-                subject_kind="system",
-                payload=payload,
-            )
-            return WriteResult(None, [event])
+            return WriteResult(None, [new_event(kind, occurred_at=now, payload=payload)])
 
         return op
 
