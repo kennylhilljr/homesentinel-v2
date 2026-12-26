@@ -9,6 +9,7 @@ A test module runs them against an adapter and its fake with a subclass::
 ``case`` can be parametrized, for example over the adapter registry.
 """
 
+import asyncio
 import logging
 import sqlite3
 import traceback
@@ -96,6 +97,7 @@ class Service:
         self.secrets = MemorySecretStore(case.secrets, on_read=self.redactor.register)
         self.random = Random(7)  # noqa: S311
         self.adapter: Any = None
+        self._timeouts: list[asyncio.Timeout] = []
         self.runner: AdapterRunner
         self.storage: SqlIntegrationStorage
         self._writer: Writer
@@ -118,10 +120,19 @@ class Service:
             clock=self.clock,
             random=self.random,
             transport=lambda _: self.fake.transport,
+            timeout=self._timeout,
         )
         self.adapter = self.case.make_adapter(self.fake)
         checked: Adapter = self.adapter
         await self.runner.add(checked, self.settings, required_secrets=self.case.required_secrets)
+
+    def _timeout(self, delay_s: float) -> asyncio.Timeout:
+        self._timeouts.append(asyncio.timeout(delay_s))
+        return self._timeouts[-1]
+
+    def expire(self) -> None:
+        """Let the time limit of the latest call run out now, without any waiting."""
+        self._timeouts[-1].reschedule(asyncio.get_running_loop().time())
 
     async def stop(self) -> None:
         await self.runner.stop()

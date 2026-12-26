@@ -75,6 +75,7 @@ ERROR_SUMMARIES: Mapping[str, str] = MappingProxyType(
         "circuit_open": "calls are stopped after repeated failures",
         "backoff_active": "the next attempt is not due yet",
         "call_refused": "the call was not made",
+        "login_not_allowed": "an adapter may log in only through ensure_login",
         "adapter_error": "adapter call failed",
     }
 )

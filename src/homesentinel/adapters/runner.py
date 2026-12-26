@@ -7,7 +7,7 @@ integration, and replaces the text of every error, which can hold an upstream bo
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
-from contextlib import suppress
+from contextlib import AbstractAsyncContextManager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from random import SystemRandom
@@ -125,12 +125,42 @@ class _Call:
     manual: bool
     epoch: int = 0
     session: int = 0  # the last session that this call can have used
+    resets: int = 0
     failures: int = 0
     login_error: AdapterError | None = None  # of a login inside the call; recorded there
     done: bool = False
 
 
 _current: ContextVar[_Call | None] = ContextVar("adapter_call", default=None)
+
+
+@dataclass(eq=False)
+class _Permit:
+    """Allows one login of one adapter, for one attempt in the ledger."""
+
+    adapter: Adapter
+    used: bool = False
+
+
+_permit: ContextVar[_Permit | None] = ContextVar("login_permit", default=None)
+
+
+class _GuardedLogin:
+    """Stands in for the ``login`` of an adapter, so that no detour reaches the vendor."""
+
+    def __init__(self, adapter: Adapter) -> None:
+        login = adapter.login
+        self._adapter = adapter
+        self.login: Callable[[], Awaitable[None]] = (
+            login.login if isinstance(login, _GuardedLogin) else login
+        )
+
+    async def __call__(self) -> None:
+        permit = _permit.get()
+        if permit is None or permit.adapter is not self._adapter or permit.used:
+            raise CallRefused("login_not_allowed")
+        permit.used = True
+        await self.login()
 
 
 class _CountingTransport(httpx.AsyncBaseTransport):
@@ -152,6 +182,7 @@ class AdapterRunner:
     """Runs the calls of every adapter. All methods belong to one event loop.
 
     ``transport`` can replace the HTTP transport of an integration, for recording and replay.
+    ``timeout`` makes the time limit of a call, so that a test can end one without waiting.
     """
 
     def __init__(
@@ -163,6 +194,7 @@ class AdapterRunner:
         clock: Clock = SYSTEM_CLOCK,
         random: RandomSource | None = None,
         transport: Callable[[str], httpx.AsyncBaseTransport | None] | None = None,
+        timeout: Callable[[float], AbstractAsyncContextManager[Any]] = asyncio.timeout,
     ) -> None:
         self._storage = storage
         self._redactor = redactor
@@ -170,6 +202,7 @@ class AdapterRunner:
         self._clock = clock
         self._random = random or SystemRandom()
         self._transport = transport or (lambda _: None)
+        self._timeout = timeout
         self._entries: dict[str, _Entry] = {}
 
     # Life cycle.
@@ -201,6 +234,8 @@ class AdapterRunner:
             count_request=lambda: self._count_request(name),
         )
         try:
+            # Before the adapter gets the chance to call it.
+            setattr(adapter, "login", _GuardedLogin(adapter))  # noqa: B010  (mypy)
             await adapter.start(context)
         except Exception:
             await http.aclose()
@@ -297,15 +332,16 @@ class AdapterRunner:
         and ends a backoff early, but never below the minimum backoff or the wait that the vendor
         asked for. It never passes a breaker or a budget. With the kind ``login``, ``fn`` must be
         the ``login`` of the adapter, and runs under the rules of ``ensure_login``. No other kind
-        takes that function.
+        takes that function, and one that calls it in some other way gets ``CallRefused``.
 
-        A ``WriteResult`` always reaches the caller. ``FAILED`` counts as a failure. ``UNVERIFIED``
+        A ``WriteResult`` reaches the caller with a known ``error_code``, and with the summary of
+        that code in place of any other ``detail``. ``FAILED`` counts as a failure. ``UNVERIFIED``
         counts as a success of the integration, which answered, though not of the write.
         """
         entry = self._entries[integration]
         call = _Call(entry, manual)
         run: Callable[[], Awaitable[T]] = fn
-        if entry.adapter is not None and (kind == "login") != (fn == entry.adapter.login):
+        if entry.adapter is not None and (kind == "login") != _is_login(entry.adapter, fn):
             raise ValueError("the login of the adapter, and nothing else, runs as a login call")
         if kind == "login":
             run = cast("Callable[[], Awaitable[T]]", lambda: self._login(entry, call))
@@ -318,7 +354,7 @@ class AdapterRunner:
             if breaker != entry.record.breaker:
                 await self._update(entry, breaker=breaker)
                 self._refuse(entry, call)  # a late refused login may have locked it meanwhile
-            call.epoch, call.failures = entry.epoch, entry.failures
+            call.epoch, call.resets, call.failures = entry.epoch, entry.resets, entry.failures
             _log.debug("adapter call op=%s kind=%s", op, kind, extra={"integration": integration})
             value, error = await self._run(call, run)
             if call.login_error is not None:  # recorded already, and nothing outweighs it
@@ -328,8 +364,9 @@ class AdapterRunner:
             elif error is not None:
                 await self._failed(call, error)
             else:
-                if isinstance(value, WriteResult) and value.status is VerifyStatus.FAILED:
-                    await self._failed(call, self._write_error(value))
+                failed = isinstance(value, WriteResult) and value.status is VerifyStatus.FAILED
+                if failed:
+                    await self._failed(call, self._write_error(cast(WriteResult, value)))
                 else:
                     await self._succeeded(call)
                 return cast(T, value)
@@ -356,8 +393,11 @@ class AdapterRunner:
         """Run the function and return its value or its error, which is safe to show."""
         token = _current.set(call)
         try:
-            async with asyncio.timeout(call.entry.settings.timeout_s):
-                return await self._with_session(call, fn), None
+            async with self._timeout(call.entry.settings.timeout_s):
+                value = await self._with_session(call, fn)
+            if isinstance(value, WriteResult):
+                value = cast(T, self._clean_result(value))
+            return value, None
         except Exception as raised:
             return None, self._clean(raised)
         finally:
@@ -408,6 +448,7 @@ class AdapterRunner:
             resets = entry.resets
             outcome: LoginOutcome = "ok"
             error: AdapterError | None = None
+            token = _permit.set(_Permit(entry.adapter))
             try:
                 await entry.adapter.login()
             except Exception as raised:
@@ -416,9 +457,10 @@ class AdapterRunner:
             except BaseException:  # cancelled, perhaps by the timeout of the call
                 await _complete(self._storage.finish_login(attempt, "error"))
                 raise
+            finally:
+                _permit.reset(token)
             # From here to the first await nothing can interrupt, so the outcome is never lost.
-            current = entry.resets == resets
-            if error is None and current:
+            if error is None and entry.resets == resets:
                 entry.logged_in = True
                 entry.session += 1
                 call.session = entry.session
@@ -429,7 +471,7 @@ class AdapterRunner:
             await _complete(self._settle_login(call, attempt, outcome))
             if error is not None:
                 raise error
-            if not current:
+            if entry.resets != resets:  # before the login ended, or while it was stored
                 # It may have used the old secret. The call logs in once more, within the budget.
                 raise SessionExpired
 
@@ -513,7 +555,10 @@ class AdapterRunner:
         now = self._clock.now_ms()
         if call.failures != entry.failures:
             # Something failed after this call began, and its wait still holds.
-            await self._update(entry, last_success_at=now)
+            changes: dict[str, Any] = {"last_success_at": now}
+            if entry.record.breaker.state is BreakerState.HALF_OPEN:  # this was the trial
+                changes |= {"consecutive_failures": 0, "consecutive_auth_failures": 0}
+            await self._update(entry, breaker=entry.record.breaker.succeeded(), **changes)
             return
         await self._update(
             entry,
@@ -536,9 +581,13 @@ class AdapterRunner:
         )
         auth = isinstance(error, AuthError)
         # A late result says nothing about the breaker of now, except that a login is refused.
-        if record.breaker.state is BreakerState.LOCKED or (call.epoch != entry.epoch and not auth):
+        if record.breaker.state is BreakerState.LOCKED:
             return
         now = self._clock.now_ms()
+        if call.epoch != entry.epoch and not auth:
+            if isinstance(error, RateLimited) and call.resets == entry.resets:
+                await self._keep_wait(entry, error, now)
+            return
         if isinstance(error, SecretMissing):  # the vendor did not fail, so nothing counts
             entry.missing.add(error.field)
             await self._update(entry, last_failure_at=now)
@@ -565,22 +614,37 @@ class AdapterRunner:
         if limited and breaker.state is not BreakerState.LOCKED:
             # Calls overlap. The reason stays too, because "retry now" recognizes the wait by it.
             code, text = record.last_error_code, record.last_error
-        delay = backoff_delay_ms(
-            failures,
-            base_s=settings.backoff_base_s,
-            max_s=settings.backoff_max_s,
-            random=self._random,
-            hint_s=error.retry_after_s if isinstance(error, RateLimited) else None,
-        )
         await self._update(
             entry,
             breaker=breaker,
-            next_attempt_at=max(wait, now + delay),
+            next_attempt_at=max(wait, now + self._delay(entry, failures, error)),
             consecutive_failures=failures,
             consecutive_auth_failures=auth_failures,
             last_failure_at=now,
             last_error_code=code,
             last_error=text,
+        )
+
+    async def _keep_wait(self, entry: _Entry, error: RateLimited, now: int) -> None:
+        """Respect the wait that the vendor asked a late call for, and change nothing else."""
+        entry.failures += 1  # so that the success of a running trial does not end the wait
+        record = entry.record
+        delay = self._delay(entry, max(1, record.consecutive_failures), error)
+        await self._update(
+            entry,
+            next_attempt_at=max(record.next_attempt_at or 0, now + delay),
+            last_failure_at=now,
+            last_error_code=error.code,
+            last_error=str(error),
+        )
+
+    def _delay(self, entry: _Entry, failures: int, error: AdapterError) -> int:
+        return backoff_delay_ms(
+            failures,
+            base_s=entry.settings.backoff_base_s,
+            max_s=entry.settings.backoff_max_s,
+            random=self._random,
+            hint_s=error.retry_after_s if isinstance(error, RateLimited) else None,
         )
 
     async def _mark_construct_error(self, entry: _Entry) -> None:
@@ -649,13 +713,19 @@ class AdapterRunner:
             error = AdapterError("secret_store_failed")
         else:
             error = AdapterError("internal_error")
-        # Only a known code is safe: a secret or an upstream answer can look like a code too.
-        if error.code not in ERROR_SUMMARIES:
-            error.code = "invalid_code"
+        error.code = _known(error.code)
         error.args = (self._summary(error.code, error.status),)
         error.__cause__ = error.__context__ = None
         error.__dict__.pop("__notes__", None)
         return error
+
+    def _clean_result(self, result: WriteResult) -> WriteResult:
+        """Return the result without any error text that came from outside."""
+        code = None if result.error_code is None else _known(result.error_code)
+        reason = "write_failed" if result.status is VerifyStatus.FAILED else None
+        shown = code or reason
+        detail = self._summary(shown) if result.detail and shown else None
+        return replace(result, error_code=code, detail=detail)
 
     def _write_error(self, result: WriteResult) -> AdapterError:
         """Return the failure that a failed write stands for."""
@@ -669,6 +739,16 @@ class AdapterRunner:
         if isinstance(status, int) and 100 <= status <= 599:
             text += f" (status {status:d})"
         return self._redactor.error_message(text)
+
+
+def _is_login(adapter: Adapter, fn: object) -> bool:
+    login = adapter.login
+    return fn == login or (isinstance(login, _GuardedLogin) and fn == login.login)
+
+
+def _known(code: str) -> str:
+    """Return the code if it is registered. A secret or an upstream answer can look like one."""
+    return code if code in ERROR_SUMMARIES else "invalid_code"
 
 
 def _state(record: HealthRecord) -> HealthState:

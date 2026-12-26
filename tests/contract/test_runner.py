@@ -5,6 +5,7 @@ import asyncio
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -77,6 +78,20 @@ def _raising(error: BaseException) -> Callable[[], Awaitable[None]]:
         raise error
 
     return fn
+
+
+async def _reached(event: asyncio.Event, task: asyncio.Task[Any]) -> None:
+    """Wait for the event, but not after the task that should set it has ended."""
+    waiter = asyncio.create_task(event.wait())
+    await asyncio.wait({waiter, task}, return_when=asyncio.FIRST_COMPLETED)
+    waiter.cancel()
+    assert event.is_set(), f"ended too early: {task}"
+
+
+async def _turns() -> None:
+    """Let the event loop deliver everything that is due. This waits for no clock."""
+    for _ in range(20):
+        await asyncio.sleep(0)
 
 
 async def _call(service: Service, fn: Callable[[], Awaitable[Any]], **options: Any) -> Any:
@@ -275,6 +290,14 @@ async def _outcome(service: Service, error: BaseException, **options: Any) -> Ad
     return None
 
 
+async def _outcome_of(service: Service, fn: Callable[[], Awaitable[Any]]) -> str | None:
+    try:
+        await _call(service, fn)
+    except AdapterError as raised:
+        return raised.code
+    return None
+
+
 async def _open(service: Service) -> None:
     await service.restart(breaker_failure_threshold=1, backoff_base_s=1, backoff_max_s=1)
     await _outcome(service, TransientError())
@@ -324,7 +347,7 @@ async def _started(service: Service, fn: Callable[[], Awaitable[Any]]) -> asynci
         return await fn()
 
     task = asyncio.create_task(_call(service, run))
-    await entered.wait()
+    await _reached(entered, task)
     return task
 
 
@@ -481,17 +504,31 @@ async def test_a_login_stopped_by_the_request_budget_is_no_failure(service: Serv
 
 
 async def test_a_slow_call_times_out(service: Service) -> None:
-    await service.restart(timeout_s=0.02)
+    task = await _started(service, asyncio.Event().wait)
+    service.expire()
     with pytest.raises(TransientError) as caught:
-        await _call(service, asyncio.Event().wait)
+        await task
     assert caught.value.code == "timeout"
     assert await _state(service) == ("degraded", "closed", "timeout")
 
 
+async def test_the_time_limit_is_the_setting(service: Service) -> None:
+    await service.restart(timeout_s=0)
+    assert await _outcome_of(service, asyncio.Event().wait) == "timeout"
+
+
 async def test_a_slow_login_times_out_and_counts_once(service: Service) -> None:
-    await service.restart(timeout_s=1)
-    service.adapter.login = asyncio.Event().wait
-    assert isinstance(await service.poll(), TransientError)
+    entered = asyncio.Event()
+
+    async def login() -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    service.adapter.login = login
+    task = asyncio.create_task(service.poll())
+    await _reached(entered, task)
+    service.expire()
+    assert isinstance(await task, TransientError)
     [row] = service.rows("SELECT outcome FROM adapter_login_attempts")
     assert row["outcome"] == "error"
     assert (await service.runner.health("deco")).consecutive_failures == 1
@@ -627,8 +664,56 @@ async def test_state_survives_a_restart(service: Service) -> None:
 
 @pytest.mark.parametrize("kind", ["read", "write"])
 async def test_the_login_does_not_run_under_another_kind(service: Service, kind: Any) -> None:
-    with pytest.raises(ValueError, match="login"):
-        await service.runner.call("deco", "x", service.adapter.login, kind)
+    unguarded = service.adapter.login.login
+    for fn in (service.adapter.login, unguarded):
+        with pytest.raises(ValueError, match="login"):
+            await service.runner.call("deco", "x", fn, kind)
+    assert service.fake.contacts == []
+
+
+@pytest.mark.parametrize("kind", ["read", "write"])
+@pytest.mark.parametrize("wrap", ["lambda", "partial", "function"])
+async def test_a_wrapped_login_reaches_no_vendor(service: Service, kind: Any, wrap: str) -> None:
+    await service.restart(login_budget_per_hour=0)
+    adapter = service.adapter
+
+    async def function() -> None:
+        await adapter.login()
+
+    fn = {
+        "lambda": lambda: adapter.login(),
+        "partial": partial(adapter.login),
+        "function": function,
+    }[wrap]
+    with pytest.raises(CallRefused) as caught:
+        await service.runner.call("deco", "x", fn, kind)
+    assert caught.value.code == "login_not_allowed"
+    assert service.fake.contacts == []
+    assert service.rows("SELECT * FROM adapter_login_attempts") == []
+    assert (await service.runner.health("deco")).consecutive_failures == 0
+
+
+async def test_a_permitted_login_runs_once(service: Service) -> None:
+    class Greedy(ReferenceAdapter):
+        async def login(self) -> None:
+            await super().login()
+            await self.login()
+
+    adapter = Greedy()
+    await service.runner.add(adapter, service.settings)
+    with pytest.raises(CallRefused):
+        await service.runner.ensure_login("deco")
+    assert len(service.fake.logins) == 1
+    # Adding the same object again does not guard it twice.
+    await service.runner.add(service.adapter, service.settings)
+    await service.runner.add(service.adapter, service.settings)
+    await service.runner.ensure_login("deco")
+    assert len(service.fake.logins) == 2
+
+
+async def test_a_login_outside_every_call_is_refused(service: Service) -> None:
+    with pytest.raises(CallRefused):
+        await service.adapter.login()
     assert service.fake.contacts == []
 
 
@@ -637,7 +722,7 @@ async def test_the_login_does_not_run_under_another_kind(service: Service, kind:
 async def test_a_refused_login_locks_whatever_ends_the_call(
     service: Service, monkeypatch: pytest.MonkeyPatch, blocked: str, ending: str
 ) -> None:
-    await service.restart(max_failed_logins=1, timeout_s=1 if ending == "timeout" else 20)
+    await service.restart(max_failed_logins=1)
     service.fake.fail_logins("auth")
     entered, release = asyncio.Event(), asyncio.Event()
     write = getattr(service.storage, blocked)
@@ -649,12 +734,13 @@ async def test_a_refused_login_locks_whatever_ends_the_call(
 
     monkeypatch.setattr(service.storage, blocked, slow)
     task = asyncio.create_task(service.poll())
-    await entered.wait()
+    await _reached(entered, task)
     if ending == "cancel":
         task.cancel()
-        await asyncio.sleep(0.01)
     else:
-        await asyncio.sleep(1.2)
+        service.expire()
+    await _turns()
+    assert not task.done()
     release.set()
     if ending == "cancel":
         with pytest.raises(asyncio.CancelledError):
@@ -718,23 +804,93 @@ async def test_an_overlapping_failure_keeps_the_wait_of_the_vendor(service: Serv
         assert error.next_attempt_at == START + 120_000
 
 
-async def test_a_login_from_before_a_reset_gives_no_session(service: Service) -> None:
-    entered, release = asyncio.Event(), asyncio.Event()
-    login = service.adapter.login
+async def _late_limit(service: Service) -> Callable[[], Awaitable[None]]:
+    """Start a read, and return what ends it with a wait of 1200 seconds."""
+    release = asyncio.Event()
 
-    async def slow() -> None:
-        await login()
+    async def fn() -> None:
+        await release.wait()
+        raise RateLimited(retry_after_s=1200)
+
+    task = await _started(service, fn)
+
+    async def end() -> None:
+        release.set()
+        with pytest.raises(RateLimited):
+            await task
+
+    return end
+
+
+async def test_a_late_wait_of_the_vendor_outlasts_an_open_breaker(service: Service) -> None:
+    await service.restart(breaker_failure_threshold=1, breaker_open_s=300)
+    end = await _late_limit(service)
+    await _outcome(service, TransientError())
+    before = service.rows("SELECT * FROM integration_health")[0]
+    await end()
+    after = service.rows("SELECT * FROM integration_health")[0]
+    for column in ("breaker", "open_until_at", "open_duration_s", "consecutive_failures"):
+        assert after[column] == before[column]
+    service.clock.advance(1_199_999)
+    await service.restart()
+    for manual in (False, True):
+        assert isinstance(await service.poll(manual=manual), BackoffActive)
+    service.clock.advance(1)
+    assert await service.poll() is None
+    assert await _state(service) == ("ok", "closed", None)
+
+
+async def test_a_wait_that_arrives_during_a_trial_outlasts_its_success(service: Service) -> None:
+    await service.restart(breaker_failure_threshold=1, breaker_open_s=300)
+    end = await _late_limit(service)
+    await _outcome(service, TransientError())
+    service.clock.advance(300_000)
+    release = asyncio.Event()
+    trial = await _started(service, release.wait)
+    await end()
+    release.set()
+    await trial
+    assert await _state(service) == ("degraded", "closed", "rate_limited")
+    health = await service.runner.health("deco")
+    assert (health.consecutive_failures, health.next_attempt_at) == (0, START + 1_500_000)
+
+
+@pytest.mark.parametrize("ending", ["reset", "lock"])
+async def test_a_late_wait_does_not_undo_a_reset_or_a_lock(service: Service, ending: str) -> None:
+    end = await _late_limit(service)
+    if ending == "reset":
+        await service.runner.reset("deco")
+    else:
+        await _outcome(service, AuthError("lockout_guard"))
+    before = service.rows("SELECT * FROM integration_health")
+    await end()
+    assert service.rows("SELECT * FROM integration_health") == before
+
+
+@pytest.mark.parametrize("blocked", ["login", "finish_login"])
+async def test_a_login_from_before_a_reset_gives_no_session(
+    service: Service, monkeypatch: pytest.MonkeyPatch, blocked: str
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    target = service.adapter if blocked == "login" else service.storage
+    original = getattr(target, blocked)
+
+    async def slow(*args: Any) -> None:
+        await original(*args)
         entered.set()
         await release.wait()
 
-    service.adapter.login = slow
+    monkeypatch.setattr(target, blocked, slow)
     task = asyncio.create_task(service.poll())
-    await entered.wait()
-    service.adapter.login = login
+    await _reached(entered, task)
+    monkeypatch.setattr(target, blocked, original)
     await service.runner.reset("deco")
+    contacts = len(service.fake.contacts)
     release.set()
     assert await task is None
-    assert len(service.fake.logins) == 2  # the second one with the changed secret
+    # The second login, with the changed secret, comes before any read.
+    assert len(service.fake.logins) == 2
+    assert len(service.fake.contacts) == contacts + 2
     assert await service.poll() is None
     assert len(service.fake.logins) == 2
 
@@ -777,7 +933,7 @@ async def test_a_slow_keychain_blocks_no_other_call(
 
     def slow(name: str) -> str:
         entered.set()
-        release.wait(2)
+        release.wait(10)
         return get(name)
 
     monkeypatch.setattr(service.secrets, "get", slow)
@@ -802,9 +958,11 @@ async def test_a_missing_secret_stays_the_reason_until_it_is_there(service: Serv
     assert await _state(service) == ("ok", "closed", None)
 
 
-def _written(status: VerifyStatus, code: str | None = None) -> Callable[[], Awaitable[WriteResult]]:
+def _written(
+    status: VerifyStatus, code: str | None = None, detail: str | None = None
+) -> Callable[[], Awaitable[WriteResult]]:
     async def fn() -> WriteResult:
-        return WriteResult(status, {"value": "on"}, {"value": "off"}, None, code)
+        return WriteResult(status, {"value": "on"}, {"value": "off"}, detail, code)
 
     return fn
 
@@ -820,12 +978,30 @@ def _written(status: VerifyStatus, code: str | None = None) -> Callable[[], Awai
 async def test_a_failed_write_is_a_failure(service: Service, code: str | None, reason: str) -> None:
     await _open(service)
     service.clock.advance(900_000)
-    fn = _written(VerifyStatus.FAILED, code)
+    fn = _written(VerifyStatus.FAILED, code, "upstream body with hscanary")
     result = await service.runner.call("deco", "write", fn, "write")
-    assert result == await fn()
+    assert (result.status, result.expected, result.observed) == (
+        VerifyStatus.FAILED,
+        {"value": "on"},
+        {"value": "off"},
+    )
+    assert result.error_code == (code and reason)
+    assert result.detail == ERROR_SUMMARIES.get(reason, "adapter call failed")
+    assert "hscanary" not in f"{result} {service.dump()}"
     assert await _state(service) == ("failing", "open", reason)
     health = await service.runner.health("deco")
     assert (health.consecutive_failures, health.last_success_at) == (2, None)
+
+
+@pytest.mark.parametrize("status", [VerifyStatus.UNVERIFIED, VerifyStatus.VERIFIED])
+async def test_the_text_of_any_write_result_is_replaced(
+    service: Service, status: VerifyStatus
+) -> None:
+    for code, shown in ((None, None), ("hscanary", "invalid_code"), ("timeout", "timeout")):
+        fn = _written(status, code, "hscanary")
+        result = await service.runner.call("deco", "write", fn, "write")
+        assert (result.status, result.error_code) == (status, shown)
+        assert "hscanary" not in str(result)
 
 
 async def test_a_failed_write_can_report_a_refused_login(service: Service) -> None:

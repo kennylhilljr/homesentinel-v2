@@ -64,8 +64,8 @@ class WriteResult:
     status: VerifyStatus
     expected: dict[str, Any]  # what the write intended, without secrets
     observed: dict[str, Any] | None  # what the read-back showed
-    detail: str | None
-    error_code: str | None
+    detail: str | None  # the runner replaces it by the summary of the code
+    error_code: str | None  # a code of ERROR_SUMMARIES
 
 
 _CODE = re.compile("[a-z][a-z0-9_]{0,63}")
@@ -263,7 +263,11 @@ class Adapter(Protocol):
         ...
 
     async def login(self) -> None:
-        """Log in once, without a retry. Only the runner calls this."""
+        """Log in once, without a retry.
+
+        The runner replaces this method on the object by one that works only inside a login of the
+        runner, once per attempt in the ledger. Any other call raises ``CallRefused``.
+        """
         ...
 
     async def probe(self) -> None:

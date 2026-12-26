@@ -387,7 +387,7 @@ class Adapter(Protocol):
 
 `AdapterContext` gives an adapter: its typed settings section, `async secret(field) -> str` (reads `<integration>/<field>` from the `SecretStore` in a worker thread, so that a slow Keychain blocks no other call, and registers the value with the redactor), an `httpx.AsyncClient` built with the adapter's timeouts and the fixture transport when recording, and `ensure_login()`, which the adapter must call instead of calling `login()` directly.
 
-Every adapter operation is invoked through `AdapterRunner.call(integration, op, fn, kind)` where `kind` is `read`, `write` or `login`. The runner, not the adapter, enforces budgets, the breaker, backoff, timeouts and health bookkeeping, and redacts every error before it is stored or logged. An error code that is not registered in `ERROR_SUMMARIES` (`runtime/logging.py`) becomes `invalid_code`, because it could be a secret or upstream text. The adapter's `login` runs only with the kind `login`; the runner rejects it under any other kind.
+Every adapter operation is invoked through `AdapterRunner.call(integration, op, fn, kind)` where `kind` is `read`, `write` or `login`. The runner, not the adapter, enforces budgets, the breaker, backoff, timeouts and health bookkeeping, and redacts every error before it is stored or logged. An error code that is not registered in `ERROR_SUMMARIES` (`runtime/logging.py`) becomes `invalid_code`, because it could be a secret or upstream text. The adapter's `login` runs only as a login of the runner: the runner replaces the method on the adapter object by a guarded one that works once per attempt in the ledger, and any other call of it, wrapped or not, is refused without reaching the vendor.
 
 ### 4.2 Budgets
 
@@ -404,7 +404,7 @@ After a failure that counts (retryable or not), the runner sets `next_attempt_at
 
 `delay = max(min(<integration>.backoff_base_s, <integration>.backoff_max_s), uniform(0, min(<integration>.backoff_max_s, <integration>.backoff_base_s * 2 ** (consecutive_failures - 1))))`
 
-Defaults: base 5 s, max 900 s. `RateLimited` with a server hint uses `max(hint, delay)`. Calls before `next_attempt_at` are refused locally (`BackoffActive`, not `CircuitOpen`; the job records `skipped_backoff`, as for every `CallRefused`). "Retry now" and the connection test may end a backoff early, but not before the minimum backoff after the last failure or the server hint, and they never pass the breaker or a budget. When calls overlap, a success that began before a failure does not end the backoff of that failure, and a later failure never shortens a wait. There is no retry loop inside a single call except a single retry after `SessionExpired`.
+Defaults: base 5 s, max 900 s. `RateLimited` with a server hint uses `max(hint, delay)`. Calls before `next_attempt_at` are refused locally (`BackoffActive`, not `CircuitOpen`; the job records `skipped_backoff`, as for every `CallRefused`). "Retry now" and the connection test may end a backoff early, but not before the minimum backoff after the last failure or the server hint, and they never pass the breaker or a budget. When calls overlap, a success that began before a failure does not end the backoff of that failure, and a later failure never shortens a wait. A late `RateLimited` extends the wait even after the breaker has moved, without changing the breaker or the counters; only a reset ends it. There is no retry loop inside a single call except a single retry after `SessionExpired`.
 
 ### 4.4 Circuit breaker
 
@@ -444,7 +444,7 @@ Every write operation returns `WriteResult`:
 - `unverified`: the write call returned success but the read-back could not confirm it within the adapter's verify window, or the read-back is not possible on this firmware. The UI shows "not confirmed"; this is never reported as success.
 - `failed`: the write call failed, or the read-back shows a state that contradicts the intended one.
 
-For the health of the integration, `failed` counts as a failed call (reason: the `error_code` of the result, or `write_failed`), and `verified` and `unverified` count as successful calls, because the vendor answered.
+For the health of the integration, `failed` counts as a failed call (reason: the `error_code` of the result, or `write_failed`), and `verified` and `unverified` count as successful calls, because the vendor answered. Like an error, the result leaves the runner without outside text: an `error_code` that is not registered becomes `invalid_code`, and `detail` becomes the summary of the code, or `null` when there is none.
 
 Per-action verify windows are in the action catalog (section 6.9).
 
