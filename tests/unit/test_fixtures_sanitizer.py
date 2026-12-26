@@ -670,7 +670,7 @@ async def test_a_registered_value_in_a_path_does_not_hide_another_credential(
         ("/x/SECRETopaque-1", "/x/{a}/{auth}", "/x/REDACTED/REDACTED"),
         ("/x/opaque-1 other-secret", "/x/{auth}", "/x/REDACTED"),
         # What is done to one part must not leave the other half of the value.
-        ("/SECRET/state", "/{hostname}/{a}/state", "/REDACTED/REDACTED/state"),
+        ("/SECRET/state", "/{b}/{a}/state", "/REDACTED/REDACTED/state"),
         ("/x;auth=SECRET/state", "/x;auth={a}/{b}/state", "/REDACTED/REDACTED/state"),
         ("/x;stok=opaque-1SECRET1/state", "/other", "/REDACTED/REDACTED/state"),
         # A registered value can also be in a fixed part.
@@ -749,6 +749,85 @@ async def test_a_name_is_learned_from_a_part_that_goes(
     # Half of a registered value is no name, so it is not replaced as one.
     assert json.loads(file.read_text())["response"]["json"] == answer | {"note": "host-01"}
     assert "officeprinter" not in file.name + file.read_text()
+
+
+@pytest.mark.parametrize(
+    ("path", "route", "secret"),
+    [
+        ("/officeprinter;id=x/tail", "/{hostname};id={a}/{b}", "printer;id=x/tail"),
+        ("/officeprinter;id=x", "/{hostname};id={a}", "printer;id=x"),
+        ("/x/officeprinter", "/{a}/{hostname}", "x/office"),
+        ("/x;host=officeprinter;id=x", "/x;host={a};id={b}", "printer;id=x"),
+        ("/x;host=officeprinter;id=x", "/{a}", "printer;id=x"),
+        ("/x;host=officeprinter;id=x/tail", "/other", "printer;id=x/tail"),
+        ("/x;host='officeprinter';id=x", "/other", "printer';id=x"),
+        ("/x;ssid=officeprinter;id=x-secret", "/other", "x-secret"),
+        # The whole name is in the registered value, or the other way round.
+        ("/officeprinter;id=x", "/{hostname};id={a}", "officeprinter;id=x"),
+        ("/officeprinter/x", "/{hostname}/{a}", "officeprinter/x"),
+        ("/officeprinter", "/{hostname}", "printer"),
+    ],
+)
+async def test_a_name_that_shares_text_with_a_registered_value_is_refused(
+    recorder: FixtureRecorder, path: str, route: str, secret: str
+) -> None:
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=Layout((route,)))
+    recorder.redactor.register("router/host-key", secret)
+    with pytest.raises(FixtureError, match="overlap in a path") as error:
+        await record_http(recorder, {path: {"note": "officeprinter"}})
+    assert "office" not in str(error.value) and "printer" not in str(error.value)
+    assert not recorder.folder.exists()
+
+
+@pytest.mark.parametrize(
+    ("path", "route"), [("/x-secret", "/{hostname}"), ("/x;host='x-secret'", "/other")]
+)
+async def test_a_name_that_is_a_registered_value_goes(
+    recorder: FixtureRecorder, path: str, route: str
+) -> None:
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=Layout((route,)))
+    recorder.redactor.register("router/host-key", "x-secret")
+    (file,) = await record_http(recorder, {path: {"note": "x-secret"}})
+    assert "x-secret" not in file.name + file.read_text()
+
+
+@pytest.mark.parametrize(
+    ("path", "route", "expected"),
+    [
+        ("/SECRET;id=office/printer", "/other", "/REDACTED/REDACTED/REDACTED"),
+        ("/office/printer;id=SECRET", "/other", "/REDACTED/REDACTED/REDACTED"),
+        # The first name takes the part in which the second one begins.
+        ("/SECRET;office/printer;den/lamp/on", "/other", "/REDACTED/REDACTED/REDACTED/REDACTED/on"),
+        ("/late-secret/on/office/printer", "/other", "/late-secret/on/host-01"),
+        # The registered value has a part of the name in it, or the names have one in common.
+        ("/office/printer;key-1/on", "/other", "/REDACTED/REDACTED/on"),
+        ("/den/office/printer", "/other", "/REDACTED/REDACTED/REDACTED"),
+        # A route says which words are fixed, and not that a value is no name.
+        ("/x/office/printer", "/x/{a}/{b}", "/x/REDACTED/REDACTED"),
+        ("/office/printer", "/office/printer", "/office/printer"),
+    ],
+)
+async def test_no_part_of_a_name_with_a_slash_is_left(
+    recorder: FixtureRecorder, path: str, route: str, expected: str
+) -> None:
+    recorder.sanitizer = sanitizer(recorder.redactor, layout=Layout((route,)))
+    recorder.redactor.register("router/host-key", "late-secret/tail-value")
+    recorder.redactor.register("router/other", "printer;key-1")
+    names = ["office/printer", "den/lamp", "den/office"]
+    path = path.replace("SECRET", "late-secret/tail-value")
+    (file,) = await record_http(recorder, {path: [{"hostname": name} for name in names]})
+    saved = json.loads(file.read_text())
+    assert saved["request"]["path"] == expected
+    assert [item["hostname"] for item in saved["response"]["json"]] == [
+        "host-01", "host-02", "host-03",
+    ]  # fmt: skip
+    if "office" not in expected:
+        for real in ("office", "printer", "den", "lamp"):
+            assert real not in file.name + file.read_text()
+    async with httpx.AsyncClient(
+        transport=ReplayTransport(load_scenario(recorder.folder)), base_url="http://10.77.0.1"
+    ) as client:
+        assert (await client.get(expected.replace("REDACTED", "fake"))).status_code == 200
 
 
 async def test_an_address_in_a_part_that_goes_is_known_but_not_listed(

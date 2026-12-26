@@ -60,7 +60,7 @@ LAYOUT = Layout(
 
 A command or a route in `maps_by_name` says that the whole answer is such an object; the request is sanitized as usual. The names of headers and of command parameters always stay. If any other key is also the name of a device, nothing is saved until `LAYOUT` says what the key is.
 
-A part of a path becomes `REDACTED` as a whole if a registered secret goes on in the next part, or has some of the fixed text of the route in it, or if the route fits the part in more than one way. The slashes stay, so that a replay finds the path. If a route such as `/{hostname}-{a}` fits in more than one way and one of its values is a name, nothing is saved.
+A part of a path becomes `REDACTED` as a whole if a registered secret goes on in the next part, or has some of the fixed text of the route in it, or if the route fits the part in more than one way. The same happens to the parts of a device name with a slash where it cannot be replaced as one. The slashes stay, so that a replay finds the path. If a route such as `/{hostname}-{a}` fits in more than one way and one of its values is a name, nothing is saved. Nor is anything saved if a name in a path overlaps a registered secret and is not the same text, because a copy of the name elsewhere would not be recognized.
 
 ## Recording
 
