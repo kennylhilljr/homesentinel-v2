@@ -27,6 +27,7 @@ from homesentinel.runtime.notify import RecordingNotifier
 from homesentinel.secrets.memory import MemorySecretStore
 from homesentinel.secrets.redact import Redactor
 from tests.contract.contract_suite import AdapterContract
+from tests.service import listener_environ
 
 ROOT = Path(__file__).parents[2]
 META = '{"meta": {"operation": "x"}, '
@@ -405,7 +406,7 @@ async def test_the_service_starts_with_a_broken_adapter(
     (home / "settings.toml").write_text(
         '[site]\nsubnet = "10.77.0.0/24"\n[router]\nhost = "10.77.0.1"\n'
     )
-    environ = {"HOME": str(tmp_path), "HS_HOME": str(home)}
+    environ = {"HOME": str(tmp_path), "HS_HOME": str(home), **listener_environ()}
     options = Options(environ=environ, adapters="fake", notifier=RecordingNotifier())
     lifecycle = Lifecycle(options, Redactor())
     assert await lifecycle.startup()

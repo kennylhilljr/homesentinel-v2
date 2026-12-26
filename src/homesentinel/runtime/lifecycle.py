@@ -1,7 +1,7 @@
 """The startup and shutdown sequences of the service (spec 3.2 and 3.6).
 
-The parts that later units build are the fields of ``Hooks``: the audit check (M0-12) and the
-listeners (M0-10). ``Lifecycle`` logs; it does not set up logging.
+The parts that later units build are the fields of ``Hooks``: the audit check and the audit of
+refused requests (M0-12). ``Lifecycle`` logs; it does not set up logging.
 """
 
 import asyncio
@@ -17,11 +17,13 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import NoReturn, Protocol
 
 from homesentinel.adapters.registry import build_registry
 from homesentinel.adapters.runner import AdapterRunner
+from homesentinel.api.auth import AuditFailure, AuthFailure, Tokens
 from homesentinel.config.loader import (
     ConfigError,
     LoadedSettings,
@@ -39,6 +41,7 @@ from homesentinel.db.repos.secret_refs import Presence, update_presence
 from homesentinel.db.repos.settings import read_overrides
 from homesentinel.db.writer import PendingEvent, Publish, WriteOp, Writer, WriteResult
 from homesentinel.runtime import lockfile
+from homesentinel.runtime.app import start_listeners
 from homesentinel.runtime.jobs import TailscaleRunner, no_tailscale, register_jobs, run_tailscale
 from homesentinel.runtime.logging import set_level
 from homesentinel.runtime.notify import Notifier, OsascriptNotifier, RecordingNotifier
@@ -71,6 +74,9 @@ RESTORE_HINT = (
 )
 _SUBFOLDERS = ("data", "data/oui", "data/archive", "migration", "releases", "run")
 
+# The test hook of spec 6.4: the process that may send identity headers. Only fake mode reads it.
+FAKE_PEER_PID = "HS_FAKE_PEER_PID"
+
 # The backups of this service (spec 3.2 step 6, migration spec 4.1 and 8.2) and their manifests.
 # The folder may hold other files of the owner. M1-12 adds the names of the nightly backups.
 _BACKUP_NAME = re.compile(
@@ -79,6 +85,10 @@ _BACKUP_NAME = re.compile(
 )
 
 _log = logging.getLogger(__name__)
+
+
+async def _audit_nothing(failure: AuthFailure) -> None:
+    """The middleware has logged the failure already."""
 
 
 class ServiceState(StrEnum):
@@ -129,6 +139,11 @@ class Context:
     scheduler: Scheduler | None = None
     schema_version: int = 0
     missing_secrets: frozenset[str] = frozenset()  # names of items, never values
+    started_at: int = 0  # ms
+    tokens: Tokens = field(default_factory=Tokens)
+    fresh_secrets: Callable[[], SecretStore] | None = None  # a store that has cached nothing
+    fake_peer_pid: int | None = None  # set only in fake mode
+    audit_auth: AuditFailure = _audit_nothing
 
 
 def _no_audit_check(conn: sqlite3.Connection) -> bool:
@@ -155,12 +170,27 @@ async def _build_adapters(context: Context) -> Sequence[Closable]:
     return (registry,)
 
 
-async def _no_listeners(context: Context) -> Closable | None:
-    return None
+def _same(store: SecretStore) -> SecretStore:
+    return store
 
 
-async def _no_token_reload(context: Context) -> None:
-    _log.info("sighup_ignored")
+async def _load_tokens(context: Context) -> None:
+    """Read both API tokens from the store, past the cache of ``context.secrets``."""
+    if context.fresh_secrets is not None:
+        await asyncio.to_thread(context.tokens.load, context.fresh_secrets())
+
+
+async def _start_listeners(context: Context) -> Closable:
+    await _load_tokens(context)
+    return await start_listeners(context)
+
+
+async def _reload_tokens(context: Context) -> None:
+    if context.fresh_secrets is None:  # the start reads them later anyway
+        _log.info("sighup_ignored")
+        return
+    await _load_tokens(context)
+    _log.info("tokens_reloaded")
 
 
 @dataclass(frozen=True)
@@ -172,12 +202,14 @@ class Hooks:
     ``build_adapters`` builds them and restores their state, without network calls (step 10).
     ``start_listeners`` raises ``OSError`` when a port is in use (step 11); closing what it
     returns also closes the event streams. ``reload_tokens`` runs on SIGHUP.
+    ``audit_auth`` records a refused request in the audit log (M0-12).
     """
 
     verify_audit: Callable[[sqlite3.Connection], bool] = _no_audit_check
     build_adapters: Callable[[Context], Awaitable[Sequence[Closable]]] = _build_adapters
-    start_listeners: Callable[[Context], Awaitable[Closable | None]] = _no_listeners
-    reload_tokens: Callable[[Context], Awaitable[None]] = _no_token_reload
+    start_listeners: Callable[[Context], Awaitable[Closable | None]] = _start_listeners
+    reload_tokens: Callable[[Context], Awaitable[None]] = _reload_tokens
+    audit_auth: Callable[[Context, AuthFailure], Awaitable[None]] | None = None
     publish: Publish | None = None
 
 
@@ -234,6 +266,8 @@ class Lifecycle:
             redactor=redactor,
             scenario=options.scenario,
         )
+        if options.hooks.audit_auth is not None:
+            self.context.audit_auth = partial(options.hooks.audit_auth, self.context)
         self._lock = lockfile.InstanceLock(lockfile.lock_path(self.context.home))
         self._started_ms: int | None = None
         self._adapters: Sequence[Closable] = ()
@@ -269,6 +303,7 @@ class Lifecycle:
 
     async def _startup(self) -> bool:
         context = self.context
+        context.started_at = context.clock.now_ms()
         os.umask(0o077)
         # Before anything is written: fake mode never touches the real HS_HOME.
         self._check_fake_home(chosen_adapters(self._environ))
@@ -285,6 +320,7 @@ class Lifecycle:
         self._check_stop()
         context.loaded = loaded
         set_level(loaded.settings.server.log_level)
+        context.fake_peer_pid = self._fake_peer_pid(loaded)
         await self._start_writer(loaded)  # step 8
         assert context.writer is not None  # noqa: S101  (started above)
         if not audit_ok:
@@ -306,7 +342,7 @@ class Lifecycle:
             self._listeners = await self._options.hooks.start_listeners(context)  # step 11
         except OSError as error:
             raise StartupError(
-                EXIT_SOFTWARE, f"cannot start the listeners: {error.strerror}"
+                EXIT_SOFTWARE, f"cannot start the listeners: {error.strerror or error}"
             ) from error
         self._check_stop()
         await self._start_scheduler(loaded)  # step 12
@@ -405,6 +441,17 @@ class Lifecycle:
         for task in done:
             if task.exception() is not None:
                 _log.warning("close_failed error=%s", type(task.exception()).__name__)
+
+    def _fake_peer_pid(self, loaded: LoadedSettings) -> int | None:
+        given = self._environ.get(FAKE_PEER_PID)
+        if given is None:
+            return None
+        if loaded.settings.runtime.adapters != "fake":
+            _log.warning("fake_peer_pid_ignored")
+            return None
+        if not given.isascii() or not given.isdigit() or int(given) == 0:
+            raise StartupError(EXIT_CONFIG, f"{FAKE_PEER_PID} must be a process id")
+        return int(given)
 
     def _check_fake_home(self, adapters: str) -> None:
         try:
@@ -581,8 +628,14 @@ class Lifecycle:
         store = self._options.secret_store
         if store is None and settings.runtime.adapters == "fake":
             store = MemorySecretStore(on_read=context.redactor.register)
-        elif store is None:
-            store = KeychainSecretStore(KEYCHAIN_SERVICE, on_read=context.redactor.register)
+        if store is None:
+            # It keeps what it has read, so only a new one sees the change of another process.
+            context.fresh_secrets = partial(
+                KeychainSecretStore, KEYCHAIN_SERVICE, on_read=context.redactor.register
+            )
+            store = context.fresh_secrets()
+        else:
+            context.fresh_secrets = partial(_same, store)
         context.secrets = store
         enabled = {
             "deco": settings.deco.enabled,
