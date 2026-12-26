@@ -10,8 +10,10 @@ import contextlib
 import json
 import logging
 import re
+import sqlite3
 from collections.abc import AsyncIterator, Callable
-from typing import TYPE_CHECKING, Annotated
+from functools import partial
+from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import Response
@@ -35,6 +37,7 @@ _PAGE = 500  # events of one replay query
 _TICK_S = 0.1  # how often an idle stream looks at the clock
 _END_S = 0.2  # for what is left to send when the stream ends
 
+_KEEPALIVE = b": keepalive\n\n"
 _EVENT_ID = re.compile("[0-9]{1,18}")
 
 router = APIRouter(tags=["Events"])
@@ -65,27 +68,37 @@ class _Stream:
         self._clock = clock
         self._last_id = last_id
         self._sent = 0  # the highest id that the replay or the reset covers
+        self._beat = clock.now_ms()  # when the last keepalive was due
 
     async def chunks(self) -> AsyncIterator[bytes]:
         yield f"retry: {RETRY_MS}\n\n".encode()
-        beat = self._clock.now_ms()
         if self._last_id is not None:
             async for chunk in self._resume(self._last_id):
                 yield chunk
         while not self.subscriber.drained:
-            now = self._clock.now_ms()
-            # The second case: the clock was set back.
-            if now - beat >= KEEPALIVE_MS or now < beat:
-                beat = now
-                yield b": keepalive\n\n"
+            if self._beat_due():
+                yield _KEEPALIVE
             event = await self.subscriber.next(_TICK_S)
-            if event is not None and event.id > self._sent:
+            if event is not None and event.id > self._sent and not self.subscriber.cut:
                 yield _message(self._redactor, event)
+
+    def _beat_due(self) -> bool:
+        now = self._clock.now_ms()
+        # The second case: the clock was set back.
+        if now - self._beat >= KEEPALIVE_MS or now < self._beat:
+            self._beat = now
+            return True
+        return False
 
     async def _resume(self, last_id: int) -> AsyncIterator[bytes]:
         """Replay what came after ``last_id``, or say that it cannot be done."""
-        window = await self._read(lambda conn: repo.replay_window(conn, self._clock.now_ms()))
-        oldest, newest = window or (0, 0)
+        now = self._clock.now_ms()
+        window = self._read(lambda conn: repo.replay_window(conn, now))
+        async for beat in self._beats_until(window):
+            yield beat
+        if self.subscriber.cut:
+            return
+        oldest, newest = window.result() or (0, 0)
         if not oldest <= last_id <= newest:
             self._sent = newest
             yield self._reset(newest, "outside_window" if last_id < oldest else "unknown_id")
@@ -93,8 +106,15 @@ class _Stream:
         self._sent, count = last_id, 0
         while True:
             after = self._sent
-            page = await self._read(lambda conn: repo.replay(conn, after, _PAGE))  # noqa: B023
+            reading = self._read(partial(repo.replay, after_id=after, limit=_PAGE))
+            async for beat in self._beats_until(reading):
+                yield beat
+            page = reading.result()
             for event in page:
+                if self.subscriber.cut:
+                    return
+                if self._beat_due():
+                    yield _KEEPALIVE
                 self._sent = event.id
                 if self.subscriber.wants(event.type):
                     count += 1
@@ -116,12 +136,22 @@ class _Stream:
         )
         return _message(self._redactor, reset)
 
-    async def _read[T](self, query: Callable[..., T]) -> T:
+    def _read[T](self, query: Callable[[sqlite3.Connection], T]) -> asyncio.Task[T]:
         def run() -> T:
             with self._reads.connection() as conn:
                 return query(conn)
 
-        return await asyncio.to_thread(run)
+        return asyncio.create_task(asyncio.to_thread(run))
+
+    async def _beats_until(self, reading: asyncio.Task[Any]) -> AsyncIterator[bytes]:
+        """Yield the keepalives that fall due while a query runs."""
+        try:
+            while not reading.done():
+                await asyncio.wait([reading], timeout=_TICK_S)
+                if self._beat_due():
+                    yield _KEEPALIVE
+        finally:
+            reading.cancel()  # does nothing to one that is done
 
 
 async def _disconnected(receive: Receive) -> None:
@@ -130,7 +160,8 @@ async def _disconnected(receive: Receive) -> None:
 
 
 class EventStreamResponse(Response):
-    """Sends a stream until the client leaves, its queue overflows or the service stops.
+    """Sends a stream until the client leaves, its queue overflows, the tokens are reloaded or the
+    service stops. Only a stop leaves time to send what is queued.
 
     A send can block for as long as the client does not read, so it runs in a task of its own,
     which can be cancelled.
@@ -163,7 +194,7 @@ class EventStreamResponse(Response):
             ended = asyncio.create_task(subscriber.ended.wait())
             tasks = [writer, gone, ended]
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            if ended.done() and not subscriber.overflowed and not gone.done():
+            if ended.done() and not subscriber.cut and not gone.done():
                 await asyncio.wait([writer], timeout=_END_S)  # the events of the shutdown
             if writer.done():
                 writer.result()  # a failed replay must not look like a normal end
@@ -175,6 +206,8 @@ class EventStreamResponse(Response):
             reason = (
                 "overflow"
                 if subscriber.overflowed
+                else "revoked"
+                if subscriber.revoked
                 else "server_closed"
                 if subscriber.ended.is_set()
                 else "client_closed"

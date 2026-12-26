@@ -5,8 +5,9 @@ import json
 import re
 import socket
 import sqlite3
+import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -14,8 +15,9 @@ from typing import Any
 import httpx
 import pytest
 
+from homesentinel.db.repos import events as repo
 from homesentinel.db.writer import CommittedEvent, PendingEvent, WriteResult
-from homesentinel.domain.events import new_event
+from homesentinel.domain.events import EventBus, new_event
 from homesentinel.runtime.lifecycle import Hooks
 from tests.service import NOW, Service, code, running_service, service_folder
 
@@ -287,15 +289,21 @@ async def test_at_evt_19_a_stalled_subscriber_slows_nobody_and_resumes_without_a
 @pytest.mark.perf
 @pytest.mark.slow
 @pytest.mark.at("AT-EVT-20")
-async def test_at_evt_20_commit_to_receipt_is_under_a_second(tmp_path: Path) -> None:
+async def test_at_evt_20_commit_to_receipt_is_under_a_second(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     committed: dict[int, float] = {}
 
-    def published(events: Any) -> None:
+    deliver = EventBus.publish
+
+    def publish(bus: EventBus, events: Sequence[CommittedEvent]) -> None:
+        # The writer calls this right after the commit; no client can have the event yet.
         now = time.monotonic()
         committed.update({event.id: now for event in events})
+        deliver(bus, events)
 
-    async with service_folder(tmp_path) as service:
-        await service.start(hooks=Hooks(publish=published))
+    monkeypatch.setattr(EventBus, "publish", publish)
+    async with running_service(tmp_path) as service:
         async with service.local(service.cli_token) as client, listen(client) as messages:
             emitting = asyncio.create_task(emit(service, 1000, per_op=1))
             received: dict[int, float] = {}
@@ -303,9 +311,9 @@ async def test_at_evt_20_commit_to_receipt_is_under_a_second(tmp_path: Path) -> 
                 event = await messages.event()
                 received[event["id"]] = time.monotonic()
             await emitting
-        # Only now: the hook can run after the client already has the event.
         latencies = [at - committed[event_id] for event_id, at in received.items()]
         assert len(latencies) == 1000
+        assert min(latencies) >= 0
         assert sorted(latencies)[949] < 1
 
 
@@ -333,6 +341,60 @@ async def test_a_reload_of_the_tokens_ends_the_open_streams(tmp_path: Path) -> N
         async with service.local("hs_cli_rotated") as renewed, listen(renewed) as messages:
             [after] = await emit(service)
             assert await messages.events(1) == [after]
+
+
+class HeldReplay:
+    """Stands in for the replay query and holds every page after the first until ``go`` is set."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, service: Service, step_ms: int = 0) -> None:
+        self.go = threading.Event()
+        self.pages = 0  # finished ones
+        self._service = service
+        self._step_ms = step_ms
+        self._replay = repo.replay
+        monkeypatch.setattr(repo, "replay", self)
+
+    def __call__(self, conn: sqlite3.Connection, after_id: int, limit: int) -> list[CommittedEvent]:
+        self._service.clock.advance(self._step_ms)
+        if self.pages:
+            self.go.wait(10)
+        found = self._replay(conn, after_id, limit)
+        self.pages += 1
+        return found
+
+
+async def test_a_reload_of_the_tokens_stops_a_replay_in_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with running_service(tmp_path) as service, service.local(service.cli_token) as client:
+        ids = await emit(service, 1200)
+        held = HeldReplay(monkeypatch, service)
+        async with listen(client, ids[0]) as messages:
+            assert await messages.events(500) == ids[1:501]
+            service.store.set("platform/cli_token", "hs_cli_rotated")
+            await Hooks().reload_tokens(service.context)
+            held.go.set()  # the next page is there at once, well within the grace of a shutdown
+            await emit(service, reason="after the revocation")
+            with pytest.raises(EOFError):
+                await messages.block()
+
+
+@pytest.mark.at("AT-EVT-15")
+async def test_at_evt_15_heartbeats_go_on_during_a_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with running_service(tmp_path) as service, service.local(service.cli_token) as client:
+        ids = await emit(service, 1200)
+        held = HeldReplay(monkeypatch, service, step_ms=15_000)
+        # No stored event passes the filter, so the replay itself sends nothing.
+        async with listen(client, ids[0], types="presence.") as messages:
+            try:
+                assert await messages.block() == [": keepalive"]  # for the first page
+                assert await messages.block() == [": keepalive"]  # while the second is read
+                assert held.pages == 1
+            finally:
+                held.go.set()
+            assert await messages.block() == [": keepalive"]
 
 
 async def test_a_published_event_is_what_was_stored(tmp_path: Path) -> None:

@@ -193,7 +193,7 @@ async def _reload_tokens(context: Context) -> None:
         return
     await _load_tokens(context)
     if context.bus is not None:
-        context.bus.disconnect()  # a stream that an old token opened ends too (spec 8.2)
+        context.bus.revoke()  # a stream that an old token opened ends too (spec 8.2)
     _log.info("tokens_reloaded")
 
 

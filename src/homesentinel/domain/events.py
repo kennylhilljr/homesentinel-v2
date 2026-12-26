@@ -517,6 +517,7 @@ class Subscriber:
         self._queue: asyncio.Queue[CommittedEvent] = asyncio.Queue(maxsize=size)
         self.ended = asyncio.Event()  # no further event will be queued
         self.overflowed = False  # an event did not fit, so the connection has to end
+        self.revoked = False  # the credential behind it may no longer be valid
 
     def wants(self, kind: str) -> bool:
         return not self._prefixes or kind.startswith(self._prefixes)
@@ -532,6 +533,8 @@ class Subscriber:
 
     async def next(self, timeout_s: float) -> CommittedEvent | None:
         """Return the next event, or None if none came within the time."""
+        if self.cut:
+            return None
         if not self._queue.empty():
             return self._queue.get_nowait()
         if not self.ended.is_set():
@@ -541,8 +544,13 @@ class Subscriber:
         return None
 
     @property
+    def cut(self) -> bool:
+        """Nothing more may be sent, not even what is queued or still to be replayed."""
+        return self.overflowed or self.revoked
+
+    @property
     def drained(self) -> bool:
-        return self.ended.is_set() and self._queue.empty()
+        return self.cut or (self.ended.is_set() and self._queue.empty())
 
 
 class EventBus:
@@ -575,12 +583,17 @@ class EventBus:
         self._subscribers.discard(subscriber)
 
     def close(self) -> None:
-        """End every subscriber and take no new one."""
+        """End every subscriber and take no new one. What is already queued can still be read."""
         self.closed = True
-        self.disconnect()
+        self._end_all()
 
-    def disconnect(self) -> None:
-        """End every subscriber; what is already queued can still be read."""
+    def revoke(self) -> None:
+        """Cut every subscriber off at once. Those with a valid credential connect again."""
+        for subscriber in self._subscribers:
+            subscriber.revoked = True
+        self._end_all()
+
+    def _end_all(self) -> None:
         for subscriber in self._subscribers:
             subscriber.ended.set()
         self._subscribers.clear()

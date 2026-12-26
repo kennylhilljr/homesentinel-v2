@@ -1,5 +1,6 @@
 """The event catalog, the bus and the event queries (spec 6.5, 6.7 and 7)."""
 
+import asyncio
 import re
 import sqlite3
 from collections.abc import Iterator
@@ -287,3 +288,20 @@ async def test_the_bus_delivers_once_in_order_and_drops_only_a_full_subscriber()
     bus.close()
     assert reading.drained and await reading.next(1) is None
     assert bus.subscribe().ended.is_set()
+
+
+async def test_a_closed_bus_lets_the_queue_be_read_and_a_revocation_does_not() -> None:
+    bus = EventBus()
+    revoked = bus.subscribe()
+    bus.publish([committed(1)])
+    await asyncio.sleep(0)
+    bus.revoke()
+    assert revoked.cut and revoked.drained and await revoked.next(1) is None
+    closing = bus.subscribe()  # after a revocation new subscribers are welcome
+    bus.publish([committed(2)])
+    await asyncio.sleep(0)
+    bus.close()
+    assert not closing.cut and not closing.drained
+    event = await closing.next(1)
+    assert event is not None and event.id == 2
+    assert closing.drained
