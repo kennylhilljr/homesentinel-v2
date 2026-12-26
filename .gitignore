@@ -24,3 +24,9 @@ backups/
 .DS_Store
 .claude/settings.local.json
 .harnesskit/
+# Web build, test output and the e2e home
+src/homesentinel/web_dist/
+.e2e-home/
+web/coverage/
+web/playwright-report/
+web/test-results/

@@ -1,0 +1,19 @@
+# Settings of the end-to-end suite (spec 13.7): fake adapters and invented values only.
+
+[runtime]
+adapters = "fake"
+
+[site]
+subnet = "10.77.0.0/24"
+
+[router]
+host = "10.77.0.1"
+
+[server]
+port = 18765
+proxy_listener = "tcp"
+proxy_port = 18766
+
+[auth]
+overlay_allowed_logins = ["e2e-owner@example.invalid"]
+extra_allowed_origins = ["http://127.0.0.1:18766"]
