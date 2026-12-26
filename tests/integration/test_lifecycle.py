@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import closing
@@ -317,7 +318,7 @@ async def test_at_plat_84_a_changed_checksum_refuses(home: Home, tmp_path: Path)
         await Lifecycle(home.options(migrations_dir=migrations), Redactor()).startup()
     assert refused.value.exit_code == 70
     assert home.rows("SELECT MAX(version) FROM schema_migrations") == [(1,)]
-    assert not lockfile.is_locked(lockfile.lock_path(home.path))
+    lockfile.InstanceLock(lockfile.lock_path(home.path)).acquire()  # it is free again
 
 
 def prepared(home: Home, *statements: str) -> None:
@@ -430,7 +431,7 @@ async def test_an_unusable_home_stops_with_73(home: Home) -> None:
 
 async def test_the_posture_check_runs_at_startup_and_the_checkpoint_works(home: Home) -> None:
     async def funnel(arguments: Sequence[str]) -> str:
-        site = {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8766"}}}
+        site = {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"}}}
         return json.dumps({"Web": {"a:443": site}, "AllowFunnel": {"a:443": True}})
 
     clock = ManualClock(NOW)
@@ -461,17 +462,253 @@ async def test_osascript_gets_the_texts_as_arguments(tmp_path: Path) -> None:
     await asyncio.sleep(0)
 
 
-async def test_an_external_backup_folder_is_left_alone(home: Home, tmp_path: Path) -> None:
-    folder = tmp_path / "elsewhere"
+async def test_only_our_own_backups_are_narrowed(home: Home, tmp_path: Path) -> None:
+    folder, outside = tmp_path / "elsewhere", tmp_path / "outside.json"
     folder.mkdir()
     folder.chmod(0o755)
-    other, backup = folder / "notes.txt", folder / "old.db"
-    for path in (other, backup):
+    ours = [
+        folder / "pre-upgrade-1-2-20261018T140300.000Z.db",
+        folder / "pre-cutover-20261018T140300Z.manifest.json",
+    ]
+    others = [folder / "notes.txt", folder / "inventory.json", folder / "photos.db", outside]
+    for path in ours + others:
         path.write_text("x")
         path.chmod(0o644)
+    (folder / "pre-cutover-20261018T140301Z.manifest.json").symlink_to(outside)
     home.settings.write_text(f'{SITE}[backup]\ndir = "{folder}"\n')
     lifecycle = Lifecycle(home.options(), Redactor())
     assert await lifecycle.startup()
     await lifecycle.shutdown("SIGTERM")
-    modes = [stat.S_IMODE(path.stat().st_mode) for path in (folder, other, backup)]
-    assert modes == [0o755, 0o644, 0o600]
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o755
+    assert {stat.S_IMODE(path.stat().st_mode) for path in ours} == {0o600}
+    assert {stat.S_IMODE(path.stat().st_mode) for path in others} == {0o644}
+
+
+@pytest.mark.parametrize("extra", ["", "[unknown]\nkey = 1\n"])
+def test_fake_mode_from_the_file_leaves_the_default_home_alone(home: Home, extra: str) -> None:
+    run = home.user / "Library/Application Support/HomeSentinel-v2/run"
+    run.mkdir(parents=True)
+    counter = run / "crash-counter.json"
+    counter.write_text('{"starts": [1]}')
+    home.settings.write_text(f'{SITE}[runtime]\nadapters = "fake"\n{extra}')
+    environ = home.environ | {"HS_SETTINGS": str(home.settings)}
+    del environ["HS_HOME"]
+    done = subprocess.run(command(), env=environ, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 78
+    assert "set HS_HOME" in done.stderr
+    assert counter.read_text() == '{"starts": [1]}'
+    assert list(run.iterdir()) == [counter]
+    assert list(run.parent.iterdir()) == [run]
+
+
+def crashed_twice(home: Home, now: int) -> None:
+    (home.path / "run").mkdir(exist_ok=True)
+    counter = lockfile.counter_path(home.path)
+    counter.write_text(json.dumps({"starts": [now - 60_000, now - 30_000]}))
+
+
+async def test_a_start_during_the_crash_count_of_another_is_no_crash(
+    home: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crashed_twice(home, NOW)
+    record, codes = lockfile.record_start, []
+
+    def contend() -> None:
+        with pytest.raises(StartupError) as refused:
+            asyncio.run(Lifecycle(home.options(), Redactor()).startup())
+        codes.append(refused.value.exit_code)
+
+    def record_start(folder: Path, now_ms: int) -> int:
+        monkeypatch.setattr(lockfile, "record_start", record)
+        thread = threading.Thread(target=contend)  # between the lock and the count
+        thread.start()
+        thread.join()
+        return record(folder, now_ms)
+
+    monkeypatch.setattr(lockfile, "record_start", record_start)
+    first = Lifecycle(home.options(), Redactor())
+    assert await first.startup()
+    assert codes == [75]
+    assert home.json("crash-counter.json") == {"starts": [NOW - 60_000, NOW - 30_000, NOW]}
+    with pytest.raises(lockfile.AlreadyRunningError):
+        lockfile.clear_hold(home.path, wait_s=0)
+    await first.shutdown("SIGTERM")
+    assert home.json("crash-counter.json") == {"starts": [NOW - 60_000, NOW - 30_000]}
+
+
+def test_of_processes_that_start_together_one_runs(home: Home, tmp_path: Path) -> None:
+    crashed_twice(home, time.time_ns() // 1_000_000)
+    script = tmp_path / "together.py"
+    script.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "import homesentinel.runtime.lifecycle\n"
+        "from homesentinel.__main__ import main\n"
+        "Path(sys.argv[1]).touch()\n"
+        "while not Path(sys.argv[2]).exists(): time.sleep(0.001)\n"
+        "sys.exit(main(['serve', '--adapters', 'fake']))\n"
+    )
+    go = tmp_path / "go"
+    ready = [tmp_path / f"ready{n}" for n in range(5)]
+    processes = [
+        subprocess.Popen(
+            [sys.executable, str(script), str(path), str(go)],
+            env=home.environ,
+            stderr=subprocess.DEVNULL,
+        )
+        for path in ready
+    ]
+    try:
+        deadline = time.monotonic() + 30
+        while not all(path.exists() for path in ready):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        go.touch()
+        while sum(process.poll() is None for process in processes) > 1:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        [winner] = [process for process in processes if process.poll() is None]
+        wait_for_log(home, f"pid={winner.pid}", winner)  # type: ignore[arg-type]
+        assert {process.poll() for process in processes} == {None, 75}
+        assert len(home.json("crash-counter.json")["starts"]) == 3
+        assert not lockfile.refusal_path(home.path).exists()
+        winner.send_signal(signal.SIGTERM)
+        assert winner.wait(timeout=10) == 0
+        assert len(home.json("crash-counter.json")["starts"]) == 2
+    finally:
+        for process in processes:
+            process.kill()
+            process.wait()
+
+
+async def test_a_write_that_outlives_the_shutdown_makes_it_unclean(home: Home) -> None:
+    lifecycle = Lifecycle(home.options(shutdown_limit_s=1.0), Redactor())
+    assert await lifecycle.startup()
+    writer = lifecycle.context.writer
+    assert writer is not None
+    started, release = threading.Event(), threading.Event()
+
+    def slow(conn: sqlite3.Connection) -> WriteResult[None]:
+        started.set()
+        release.wait(20)
+        return WriteResult(None)
+
+    try:
+        writer.submit(slow)
+        assert await asyncio.to_thread(started.wait, 5)
+        began = time.monotonic()
+        await lifecycle.shutdown("SIGTERM")
+        assert time.monotonic() - began < 1.5
+        assert not lifecycle.clean
+        assert lifecycle.context.state is ServiceState.STOPPING
+        assert home.json("crash-counter.json") == {"starts": [NOW]}
+        with pytest.raises(lockfile.AlreadyRunningError):
+            lockfile.InstanceLock(lockfile.lock_path(home.path)).acquire()
+    finally:
+        release.set()
+        await asyncio.to_thread(writer.drain)
+
+
+SLOW_START = """
+import asyncio, sys, time
+from homesentinel.runtime.lifecycle import Hooks, Options, run_service
+from homesentinel.secrets.redact import Redactor
+
+def verify_audit(conn):
+    print("checking", flush=True)
+    time.sleep(float(sys.argv[1]))
+    return True
+
+async def build_adapters(context):
+    print("built", flush=True)
+    return ()
+
+hooks = Hooks(verify_audit=verify_audit, build_adapters=build_adapters)
+options = Options(adapters="fake", hooks=hooks, shutdown_limit_s=float(sys.argv[2]))
+sys.exit(asyncio.run(run_service(options, Redactor())))
+"""
+
+
+@pytest.mark.parametrize(
+    ("step_s", "limit_s", "code", "crashes"),
+    [
+        pytest.param("1", "9", 0, 0, id="stops at the next step"),
+        pytest.param("60", "1", 1, 1, id="ends at the limit"),
+    ],
+)
+def test_sigterm_during_a_slow_startup_step(
+    home: Home, step_s: str, limit_s: str, code: int, crashes: int
+) -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", SLOW_START, step_s, limit_s],
+        env=home.environ,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline() == "checking\n"
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=10) == code
+        assert process.stdout.read() == ""  # no later step ran
+        assert len(home.json("crash-counter.json")["starts"]) == crashes
+    finally:
+        process.kill()
+        process.communicate()
+
+
+@pytest.mark.parametrize("link", ["symlink_to", "hardlink_to"])
+async def test_a_linked_lock_file_is_refused(home: Home, tmp_path: Path, link: str) -> None:
+    document = tmp_path / "document"
+    document.write_text("precious")
+    (home.path / "run").mkdir()
+    getattr(lockfile.lock_path(home.path), link)(document)
+    with pytest.raises(StartupError) as refused:
+        await Lifecycle(home.options(), Redactor()).startup()
+    assert refused.value.exit_code == 73
+    assert document.read_text() == "precious"
+
+
+def test_a_linked_run_file_is_replaced_and_not_followed(tmp_path: Path) -> None:
+    document = tmp_path / "document"
+    document.write_text("precious")
+    (tmp_path / "run").mkdir()
+    lockfile.counter_path(tmp_path).symlink_to(document)
+    lockfile.record_start(tmp_path, NOW)
+    assert document.read_text() == "precious"
+    assert not lockfile.counter_path(tmp_path).is_symlink()
+    assert [path.name for path in (tmp_path / "run").iterdir()] == ["crash-counter.json"]
+
+
+def failing_write(broken: str) -> Any:
+    write = lockfile._write_json
+
+    def write_json(path: Path, value: object) -> None:
+        if path.name == broken:
+            raise PermissionError(13, "Permission denied", str(path))
+        write(path, value)
+
+    return write_json
+
+
+async def test_a_hold_is_honored_when_the_counter_cannot_be_written(
+    home: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (home.path / "run").mkdir()
+    lockfile.write_refusal(home.path, lockfile.CRASH_LOOP, NOW, "")
+    monkeypatch.setattr(lockfile, "_write_json", failing_write("crash-counter.json"))
+    assert not await Lifecycle(home.options(), Redactor()).startup()
+    assert not home.database.exists()
+
+
+@pytest.mark.parametrize("broken", ["crash-counter.json", "startup-refused.json"])
+async def test_no_start_without_a_working_crash_guard(
+    home: Home, monkeypatch: pytest.MonkeyPatch, broken: str
+) -> None:
+    crashed_twice(home, NOW)
+    lockfile.record_start(home.path, NOW - 1)
+    monkeypatch.setattr(lockfile, "_write_json", failing_write(broken))
+    with pytest.raises(StartupError) as refused:
+        await Lifecycle(home.options(), Redactor()).startup()
+    assert refused.value.exit_code == 73
+    assert not home.database.exists()

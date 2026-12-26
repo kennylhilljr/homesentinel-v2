@@ -115,6 +115,27 @@ def check_fake_adapters_home(adapters: str, environ: Mapping[str, str] | None = 
         )
 
 
+def _settings_path(environ: Mapping[str, str]) -> Path:
+    override = environ.get("HS_SETTINGS")
+    return Path(_expand(override, environ)) if override else hs_home(environ) / "settings.toml"
+
+
+def chosen_adapters(environ: Mapping[str, str]) -> str:
+    """Return ``runtime.adapters`` as the environment or the file sets it, before validation.
+
+    The lifecycle needs it before it writes anything, also when other settings are wrong.
+    """
+    key, variable = "runtime.adapters", "HS__RUNTIME__ADAPTERS"
+    raw = environ.get(variable)
+    if raw is not None:
+        # Without its quotes the value is refused later, but what it asks for is clear.
+        return str(_read_environment({variable: raw}, []).get(key, raw.strip("\"' ")))
+    try:
+        return str(_read_file(_settings_path(environ), False, []).get(key, "real"))
+    except ConfigError:
+        return "real"
+
+
 def _not_set(key: str, path: Path) -> str:
     return f"{key} is not set; add it to {path}"
 
@@ -297,8 +318,7 @@ def load_settings(
     environ = os.environ if environ is None else environ
     named = path is not None or bool(environ.get("HS_SETTINGS"))
     if path is None:
-        override = environ.get("HS_SETTINGS")
-        path = Path(_expand(override, environ)) if override else hs_home(environ) / "settings.toml"
+        path = _settings_path(environ)
 
     problems: list[str] = []
     layers = (

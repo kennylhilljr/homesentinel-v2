@@ -8,21 +8,25 @@ at the next tick each job that is due runs once.
 import asyncio
 import logging
 import random
+import sqlite3
 import zoneinfo
 from collections.abc import Awaitable, Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, tzinfo
+from typing import Any
 
 from homesentinel.db.connection import ReadPool
 from homesentinel.db.repos import jobs as job_runs
 from homesentinel.db.repos.alerts import raise_alert
-from homesentinel.db.writer import Writer
+from homesentinel.db.writer import Writer, WriteResult
 from homesentinel.runtime.logging import correlate
 from homesentinel.timeutil import Clock
 
 TICK_S = 0.5
 START_SPREAD_MS = 10_000
 JITTER = 0.1
+CANCEL_GRACE_S = 0.5  # real time, for a handler to end after it was cancelled
+CANCEL_LIMIT_S = CANCEL_GRACE_S + 0.5  # the same, with the bookkeeping after it
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 _log = logging.getLogger(__name__)
@@ -117,15 +121,24 @@ class _State:
     job: Job
     due_at: int = 0  # interval jobs
     covered_until: int = -1  # calendar jobs: slots up to here have had their run
-    task: asyncio.Task[None] | None = None
+    task: asyncio.Task[None] | None = None  # the bookkeeping of a run; never cancelled
+    handler: asyncio.Task[JobOutcome | None] | None = None
     started_at: int = 0
-    timed_out: bool = False
+    ended: JobOutcome | None = None  # why the run was cut off, if it was
+    cut_off: asyncio.Event = field(default_factory=asyncio.Event)
     skips: int = 0  # ticks that fell while the job was still running
     last_status: str | None = None
 
     @property
     def running(self) -> bool:
-        return self.task is not None and not self.task.done()
+        """Tell whether a run goes on, counting a handler that ignores its cancellation."""
+        return any(task is not None and not task.done() for task in (self.task, self.handler))
+
+    def cut(self, outcome: JobOutcome) -> None:
+        """End the run with this outcome, unless its handler has ended already."""
+        if self.ended is None:
+            self.ended = outcome
+            self.cut_off.set()
 
 
 class Scheduler:
@@ -196,9 +209,8 @@ class Scheduler:
         first, self._ticked = not self._ticked, True
         for state in self._jobs.values():
             over = now - state.started_at >= state.job.timeout_s * 1000
-            if state.task is not None and state.running and over and not state.timed_out:
-                state.timed_out = True
-                state.task.cancel()
+            if state.running and over:
+                state.cut(JobOutcome("timeout"))
             if not self._take_due(state, now, first and state.job.run_at_start):
                 continue
             if state.running:
@@ -206,7 +218,7 @@ class Scheduler:
                 _log.info("job_tick_skipped", extra={"job": state.job.id})
                 continue
             state.started_at = now
-            state.timed_out = False
+            state.ended, state.cut_off, state.handler = None, asyncio.Event(), None
             state.task = asyncio.create_task(self._execute(state), name=f"job {state.job.id}")
 
     async def wait_idle(self) -> None:
@@ -215,8 +227,12 @@ class Scheduler:
         if running:
             await asyncio.wait(running)
 
-    async def stop(self, grace_s: float) -> None:
-        """Start no more runs, wait for the running ones, then cancel what is left."""
+    async def stop(self, grace_s: float, cancel_s: float = CANCEL_LIMIT_S) -> None:
+        """Start no more runs, wait for the running ones, then cancel what is left.
+
+        On return the outcome of every run is in the queue of the writer, unless ``cancel_s`` is
+        shorter than a handler needs to end.
+        """
         self._stopping = True
         if self._loop_task is not None:
             self._loop_task.cancel()
@@ -224,11 +240,11 @@ class Scheduler:
         if not running:
             return
         _, left = await asyncio.wait(running, timeout=grace_s)
-        for task in left:
-            task.cancel()
+        for state in self._jobs.values():
+            if state.task in left:
+                state.cut(JobOutcome("failed", job_runs.CANCELLED))
         if left:
-            # Bounded, because a handler may swallow the cancellation.
-            await asyncio.wait(left, timeout=0.5)
+            await asyncio.wait(left, timeout=cancel_s)
 
     def _take_due(self, state: _State, now: int, forced: bool) -> bool:
         """Tell whether the job is due, and move its schedule on if it is."""
@@ -260,45 +276,85 @@ class Scheduler:
 
     async def _execute(self, state: _State) -> None:
         job = state.job
+        record = job_runs.RunRecord(job.id, state.started_at)
         with correlate():
             try:
-                run_id = await self._writer.write(job_runs.start_run(job.id, state.started_at))
-                status, detail = "ok", None
-                try:
-                    outcome = await job.handler()
-                    if outcome is not None:
-                        status, detail = outcome.status, outcome.detail
-                except asyncio.CancelledError:
-                    status, detail = "failed", job_runs.CANCELLED
-                except Exception as error:
-                    status, detail = "failed", type(error).__name__
-                    _log.error("job_failed", exc_info=error, extra={"job": job.id})
-                if state.timed_out:
-                    status, detail = "timeout", None
-                await self._finish(state, run_id, status, detail)
+                start = asyncio.ensure_future(self._writer.write(record.start()))
+                start.add_done_callback(_consume)
+                await self._until_cut_off(state, start)
+                if start.done():
+                    start.result()  # raises if the run cannot be recorded
+                outcome = state.ended or await self._call(state)
+                await self._finish(state, record, outcome)
             except Exception as error:
                 _log.error("job_not_recorded", exc_info=error, extra={"job": job.id})
 
-    async def _finish(self, state: _State, run_id: int, status: str, detail: str | None) -> None:
-        job, now = state.job, self._clock.now_ms()
+    async def _until_cut_off(self, state: _State, work: asyncio.Future[Any]) -> None:
+        """Wait for the work, or until a timeout or the shutdown cuts the run off."""
+        cut_off = asyncio.ensure_future(state.cut_off.wait())
+        try:
+            await asyncio.wait({work, cut_off}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            cut_off.cancel()
+
+    async def _call(self, state: _State) -> JobOutcome:
+        """Run the handler in a task of its own, the only one that is ever cancelled."""
+        job = state.job
+
+        async def call() -> JobOutcome | None:
+            return await job.handler()
+
+        handler = state.handler = asyncio.create_task(call(), name=f"handler {job.id}")
+        handler.add_done_callback(_consume)
+        await self._until_cut_off(state, handler)
+        if not handler.done():
+            handler.cancel()
+            await asyncio.wait({handler}, timeout=CANCEL_GRACE_S)
+            if not handler.done():
+                _log.warning("job_ignores_cancellation", extra={"job": job.id})
+            assert state.ended is not None  # noqa: S101  (it was cut off)
+            return state.ended
+        if handler.cancelled():
+            return JobOutcome("failed", "CancelledError")
+        error = handler.exception()
+        if error is not None:
+            _log.error("job_failed", exc_info=error, extra={"job": job.id})
+            return JobOutcome("failed", type(error).__name__)
+        return handler.result() or JobOutcome()
+
+    async def _finish(self, state: _State, record: job_runs.RunRecord, outcome: JobOutcome) -> None:
+        job, now, status = state.job, self._clock.now_ms(), outcome.status
         state.last_status = status
-        await self._writer.write(job_runs.finish_run(run_id, status, now, detail))
+        finish = record.finish(status, now, outcome.detail)
+        failed = status == "timeout" or (
+            status == "failed" and outcome.detail != job_runs.CANCELLED
+        )
+        alert = raise_alert(
+            type="job_failed",
+            severity="warning",
+            dedupe_key=f"job_failed:{job.id}",
+            title=f"The job {job.id} failed",
+            detail=f"status {status}",
+            subject_kind="job",
+            subject_id=job.id,
+            clock=self._clock,
+        )
+
+        def op(conn: sqlite3.Connection) -> WriteResult[None]:
+            # One op, so that the shutdown cannot come between the row and its alert.
+            finish(conn)
+            raise_it = failed and not isinstance(job.schedule, Interval)
+            return WriteResult(None, alert(conn).events if raise_it else [])
+
+        await self._writer.write(op, name="finish_run")
         _log.info(
             "job_finished status=%s",
             status,
             extra={"job": job.id, "duration_ms": now - state.started_at},
         )
-        failed = status == "timeout" or (status == "failed" and detail != job_runs.CANCELLED)
-        if failed and not isinstance(job.schedule, Interval):
-            await self._writer.write(
-                raise_alert(
-                    type="job_failed",
-                    severity="warning",
-                    dedupe_key=f"job_failed:{job.id}",
-                    title=f"The job {job.id} failed",
-                    detail=f"status {status}",
-                    subject_kind="job",
-                    subject_id=job.id,
-                    clock=self._clock,
-                )
-            )
+
+
+def _consume(task: asyncio.Future[Any]) -> None:
+    """Mark the exception as seen; asyncio would otherwise report it for an abandoned task."""
+    if not task.cancelled():
+        task.exception()

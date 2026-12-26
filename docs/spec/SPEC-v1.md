@@ -238,10 +238,10 @@ Blocking work runs off the loop: SQLite reads in a thread pool (`anyio.to_thread
 
 | Step | Action | On failure |
 |---|---|---|
-| 0 | Crash-loop guard: read `run/crash-counter.json` (start times of starts that did not end in a clean shutdown) and append this start (a start while another instance holds the lock is not counted). If this is the fourth start within 600 s, that is, after three crashes in 10 minutes (platform FR-27.4), hold. | hold: write `run/startup-refused.json` (reason `crash_loop`), post a macOS notification, exit 0 so that launchd (`KeepAlive = {SuccessfulExit = false}`) does not restart it; the hold stays, also after the 600 s, until `hs service start` clears the counter and the hold |
+| 0 | Crash-loop guard: read `run/crash-counter.json` (start times of starts that did not end in a clean shutdown) and append this start (a start while another instance holds the lock is not counted). The lock of step 3 is taken here already, because only its holder may change the files of this step; a start that does not get it goes on to step 3, which refuses it. If this is the fourth start within 600 s, that is, after three crashes in 10 minutes (platform FR-27.4), hold. | hold: write `run/startup-refused.json` (reason `crash_loop`), post a macOS notification, exit 0 so that launchd (`KeepAlive = {SuccessfulExit = false}`) does not restart it; the hold stays, also after the 600 s, until `hs service start` clears the counter and the hold. Exit 73 if the files in `run/` cannot be used, for example because the lock file is a link |
 | 1 | Load and validate settings (section 9). `site.subnet` and `router.host` have no default and must be set. | exit 78 (`EX_CONFIG`), error to stderr. A missing required key is named, for example `site.subnet is not set; add it to $HS_HOME/settings.toml` (with the resolved path); if both are missing, one line each |
 | 2 | Set `umask 077`; create `HS_HOME` subdirectories; check modes (section 8.8). | exit 73 (`EX_CANTCREAT`) |
-| 3 | Acquire `run/homesentinel.lock` with `fcntl.flock(LOCK_EX \| LOCK_NB)`; write the PID into it. | exit 75 (`EX_TEMPFAIL`), log "another instance is running" |
+| 3 | Hold `run/homesentinel.lock`, taken in step 0 with `fcntl.flock(LOCK_EX \| LOCK_NB)`, with the PID in it. | exit 75 (`EX_TEMPFAIL`), log "another instance is running" |
 | 4 | Open the database (create it if absent). Run `PRAGMA quick_check`. | on anything but `ok`: write `run/startup-refused.json` with the reason and the `hs restore` hint, post a macOS notification, exit 70 (`EX_SOFTWARE`) |
 | 5 | `PRAGMA wal_checkpoint(TRUNCATE)`. | log a warning, continue |
 | 6 | Apply pending schema migrations. Before applying any, take an online backup named `pre-upgrade-<from>-<to>-<timestamp>.db`. | exit 70, database left at the previous version |
@@ -300,7 +300,7 @@ Read connections: a pool of 4 connections opened with the URI `file:<path>?mode=
 | `integrations.capability_probe` | daily "04:10" | each enabled adapter | 120 s | runs (reads only); leaves out hiboost | `integration_health.capabilities` |
 | `sync.drift_check` | daily `sync.drift_check_at` ("06:45"), and on `POST /sync/check` | none (stored data only; never calls an adapter) | 60 s | runs (Deco applies are refused in shadow mode) | `sync_items`, events, alert `sync_drift`; auto-apply actions when enabled (section 5.5) |
 | `audit.anchor` | daily "00:05" | none | 10 s | runs | log line with the audit head hash (section 8.6) |
-| `security.posture_check` | daily "04:20", and at startup | none | 30 s | runs | alert `funnel_detected` when `tailscale funnel status --json` (when the CLI exists) shows a Funnel for the service (platform FR-28.1) |
+| `security.posture_check` | daily "04:20", and at startup | none | 30 s | runs | alert `funnel_detected` when `tailscale funnel status --json` (when the CLI exists) shows a Funnel for the local listener or the configured proxy listener (platform FR-28.1) |
 
 ### 3.6 Shutdown
 
@@ -312,6 +312,8 @@ On `SIGTERM` or `SIGINT` the process exits within 10 s in total (platform FR-27.
 4. Drain the writer queue (up to 4 s), then `PRAGMA wal_checkpoint(PASSIVE)` and close all connections.
 5. Close adapter sessions (SSH connection, HTTP clients); no logout calls that would count against login budgets.
 6. Record a clean shutdown in `run/crash-counter.json`; release the lock file; exit 0.
+
+The limit counts from the signal, also during startup, which then stops at its next step. If a database write still runs at the end, the process exits with 1 and records no clean shutdown; the lock stays held until the process is gone, and SQLite rolls the write back.
 
 ## 4. Adapter contract and adapters (ADR 0005)
 

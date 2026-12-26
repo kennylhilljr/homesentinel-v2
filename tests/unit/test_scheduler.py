@@ -3,8 +3,9 @@
 import asyncio
 import random
 import sqlite3
-from collections.abc import AsyncIterator
-from contextlib import closing
+import threading
+from collections.abc import AsyncIterator, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +15,7 @@ import pytest
 
 from homesentinel.db.connection import ReadPool, open_read_only, open_read_write
 from homesentinel.db.migrate import migrate
-from homesentinel.db.writer import Writer
+from homesentinel.db.writer import Writer, WriteResult
 from homesentinel.runtime.scheduler import (
     Daily,
     Interval,
@@ -260,3 +261,114 @@ def test_slots_follow_local_time_across_daylight_saving() -> None:
     assert next_slot(Monthly(1, "04:30"), at("2026-12-25T00:00:00"), UTC) == at(
         "2027-01-01T04:30:00"
     )
+
+
+@contextmanager
+def busy(writer: Writer) -> Iterator[None]:
+    """Keep the writer in one op until the end of the block."""
+    release = threading.Event()
+
+    def op(conn: sqlite3.Connection) -> WriteResult[None]:
+        release.wait(10)
+        return WriteResult(None)
+
+    writer.submit(op)
+    try:
+        yield
+    finally:
+        release.set()
+
+
+JOB_FAILED = "SELECT 1 FROM alerts WHERE type = 'job_failed'"
+
+
+async def test_a_timeout_while_the_start_is_written(env: Env) -> None:
+    fake, scheduler = Fake(), env.scheduler()
+    scheduler.register(job(fake, Daily("04:00")))
+    await scheduler.prepare()
+    with busy(env.writer):
+        await scheduler.tick()
+        await settle()
+        env.clock.advance(60_000)
+        await scheduler.tick()
+        await settle()
+    await scheduler.wait_idle()
+    assert fake.calls == 0
+    assert env.runs() == [("test.job", "timeout")]
+    assert len(env.rows(JOB_FAILED)) == 1
+
+
+async def test_a_timeout_while_the_end_is_written_changes_nothing(env: Env) -> None:
+    fake, scheduler = Fake(), env.scheduler()
+    fake.release.clear()
+    scheduler.register(job(fake, Daily("04:00")))
+    await scheduler.prepare()
+    await scheduler.tick()
+    await settle()
+    with busy(env.writer):
+        fake.release.set()
+        await settle()
+        env.clock.advance(60_000)
+        await scheduler.tick()
+        await settle()
+    await scheduler.wait_idle()
+    assert env.runs() == [("test.job", "ok")]
+    assert env.rows(JOB_FAILED) == []
+
+
+@pytest.mark.parametrize("phase", ["start", "end"])
+async def test_a_shutdown_during_a_write_leaves_no_running_row(env: Env, phase: str) -> None:
+    fails = phase == "end"
+
+    async def handler() -> None:
+        await release.wait()
+        raise RuntimeError("no")
+
+    release, scheduler = asyncio.Event(), env.scheduler()
+    scheduler.register(Job(id="a", schedule=Daily("04:00"), handler=handler, timeout_s=60))
+    await scheduler.prepare()
+    if fails:
+        await scheduler.tick()
+        await settle()
+    with busy(env.writer):
+        if fails:
+            release.set()
+        else:
+            await scheduler.tick()
+        await settle()
+        await scheduler.stop(0.01)
+    assert await asyncio.to_thread(env.writer.drain)  # what is queued is enough
+    detail = "RuntimeError" if fails else "cancelled at shutdown"
+    assert env.rows("SELECT status, detail FROM job_runs") == [("failed", detail)]
+    assert len(env.rows(JOB_FAILED)) == int(fails)
+
+
+async def test_a_handler_that_ignores_cancellation_is_recorded_and_not_overlapped(
+    env: Env,
+) -> None:
+    release, calls = asyncio.Event(), 0
+
+    async def stubborn() -> None:
+        nonlocal calls
+        calls += 1
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                continue
+
+    scheduler = env.scheduler()
+    scheduler.register(
+        Job(id="a", schedule=Interval(60), handler=stubborn, timeout_s=60, run_at_start=True)
+    )
+    await scheduler.prepare()
+    await scheduler.tick()
+    await settle()
+    await step(scheduler, env, 60_000)
+    assert env.runs() == [("a", "timeout")]
+    await step(scheduler, env, 70_000)
+    assert calls == 1
+    release.set()
+    await settle()
+    await step(scheduler, env, 70_000)
+    assert calls == 2

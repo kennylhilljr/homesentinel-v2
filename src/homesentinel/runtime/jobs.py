@@ -73,9 +73,11 @@ def _configs(node: object) -> list[dict[str, object]]:
     return found
 
 
-def _is_ours(target: str, ports: set[int], socket: str) -> bool:
+def _is_ours(target: str, ports: set[int], socket: str | None) -> bool:
     """Tell whether a proxy target of Tailscale is one of the listeners of the service."""
     if target.startswith("unix:"):
+        if socket is None:
+            return False
         path = target.removeprefix("unix:")
         return os.path.normpath("/" + path.lstrip("/")) == os.path.normpath(socket)
     if target.isdigit():
@@ -92,8 +94,12 @@ def funnels_service(status: str, server: ServerSettings) -> bool:
     Raises ``ValueError`` when the output has another shape.
     """
     configs = _configs(json.loads(status or "{}"))
-    ports = {server.port, server.proxy_port}
-    socket = str(Path(server.proxy_socket))
+    # Only one of the two proxy listeners exists; something else may use the other endpoint.
+    ports, socket = {server.port}, None
+    if server.proxy_listener == "tcp":
+        ports.add(server.proxy_port)
+    else:
+        socket = str(Path(server.proxy_socket))
     try:
         funneled = {
             str(name)

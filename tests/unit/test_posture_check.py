@@ -15,7 +15,9 @@ from homesentinel.db.writer import Writer
 from homesentinel.runtime.jobs import funnels_service, posture_check
 from homesentinel.timeutil import ManualClock
 
-SERVER = ServerSettings(proxy_socket="/tmp/hs/run/proxy.sock")  # noqa: S108
+SOCKET = "/tmp/hs/run/proxy.sock"  # noqa: S108
+UNIX = ServerSettings(proxy_listener="unix", proxy_socket=SOCKET)
+TCP = ServerSettings(proxy_listener="tcp", proxy_socket=SOCKET)
 HOST = "mac.example-tailnet.ts.net:443"
 
 
@@ -26,39 +28,47 @@ def web(target: str, *, funnel: bool = True) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize(
-    "status",
-    [
-        web("http://127.0.0.1:8766"),
-        web("http://127.0.0.1:8765"),
-        web("http://localhost:8766/"),
-        web("unix:/tmp/hs/run/proxy.sock"),
-        {"TCP": {"443": {"TCPForward": "127.0.0.1:8766"}}, "AllowFunnel": {HOST: True}},
-        {"Foreground": {"session": web("http://127.0.0.1:8765")}},
-    ],
-)
-def test_a_funnel_to_the_service_is_found(status: dict[str, Any]) -> None:
-    assert funnels_service(json.dumps(status), SERVER)
+FORWARD = {"TCP": {"443": {"TCPForward": "127.0.0.1:8766"}}, "AllowFunnel": {HOST: True}}
 
 
 @pytest.mark.parametrize(
-    "status",
+    ("server", "status"),
     [
-        {},
-        web("http://127.0.0.1:8766", funnel=False),  # serve only, which is how it should be
-        web("http://127.0.0.1:3000"),  # a Funnel for something else
-        web("http://192.0.2.7:8766"),
-        web("unix:/tmp/other.sock"),
+        (UNIX, web("http://127.0.0.1:8765")),
+        (TCP, web("http://127.0.0.1:8765")),
+        (TCP, web("http://127.0.0.1:8766")),
+        (TCP, web("http://localhost:8766/")),
+        (TCP, FORWARD),
+        (UNIX, web(f"unix:{SOCKET}")),
+        (UNIX, {"Foreground": {"session": web("http://127.0.0.1:8765")}}),
     ],
 )
-def test_other_configurations_are_not(status: dict[str, Any]) -> None:
-    assert not funnels_service(json.dumps(status), SERVER)
+def test_a_funnel_to_the_service_is_found(server: ServerSettings, status: dict[str, Any]) -> None:
+    assert funnels_service(json.dumps(status), server)
+
+
+@pytest.mark.parametrize(
+    ("server", "status"),
+    [
+        (UNIX, {}),
+        (TCP, web("http://127.0.0.1:8766", funnel=False)),  # serve only, as it should be
+        (TCP, web("http://127.0.0.1:3000")),  # a Funnel for something else
+        (TCP, web("http://192.0.2.7:8766")),
+        (UNIX, web("unix:/tmp/other.sock")),
+        # The endpoint of the proxy listener that is not in use belongs to something else.
+        (UNIX, web("http://127.0.0.1:8766")),
+        (UNIX, FORWARD),
+        (TCP, web(f"unix:{SOCKET}")),
+    ],
+)
+def test_other_configurations_are_not(server: ServerSettings, status: dict[str, Any]) -> None:
+    assert not funnels_service(json.dumps(status), server)
 
 
 @pytest.mark.parametrize("status", ["not json", "[]", '{"AllowFunnel": [1]}'])
 def test_output_of_another_shape_is_an_error(status: str) -> None:
     with pytest.raises(ValueError):
-        funnels_service(status, SERVER)
+        funnels_service(status, TCP)
 
 
 @pytest.fixture
@@ -85,7 +95,7 @@ async def test_at_plat_33_a_funnel_raises_a_critical_alert(tmp_path: Path, write
         asked.append(arguments)
         return json.dumps(web("http://127.0.0.1:8766"))
 
-    check = posture_check(writer=writer, server=SERVER, clock=ManualClock(1000), runner=runner)
+    check = posture_check(writer=writer, server=TCP, clock=ManualClock(1000), runner=runner)
     assert (await check()).detail == "funnel detected"
     assert asked == [("funnel", "status", "--json")]
     assert alerts(tmp_path) == [("funnel_detected", "critical", "open")]
@@ -98,6 +108,6 @@ async def test_no_cli_or_no_funnel_raises_nothing(
     async def runner(arguments: Sequence[str]) -> str | None:
         return output
 
-    check = posture_check(writer=writer, server=SERVER, clock=ManualClock(1000), runner=runner)
+    check = posture_check(writer=writer, server=TCP, clock=ManualClock(1000), runner=runner)
     assert (await check()).status == "ok"
     assert alerts(tmp_path) == []

@@ -80,7 +80,7 @@ class _Job:
     op: WriteOp[Any]
     name: str
     future: Future[Any]
-    transaction: bool = True
+    transaction: bool = True  # False only for the checkpoint
 
 
 def _checkpoint(conn: sqlite3.Connection) -> WriteResult[bool]:
@@ -148,30 +148,31 @@ class Writer:
                     raise WriterBusy("the database writer queue is full")
         return job.future
 
-    async def write[T](
-        self, op: WriteOp[T], *, name: str | None = None, transaction: bool = True
-    ) -> T:
+    async def write[T](self, op: WriteOp[T], *, name: str | None = None) -> T:
         """Queue an op and wait for its value without blocking the event loop.
 
         Cancelling the wait drops an op that has not started. A running op still completes.
         """
-        job = self._job(op, name, transaction)
+        value: T = await self._run_job(self._job(op, name))
+        return value
+
+    async def checkpoint(self) -> bool:
+        """Run a passive WAL checkpoint on the writer thread, outside any transaction.
+
+        Returns whether no other connection was in the way. SQLite refuses a checkpoint inside a
+        transaction; this is the only job without one.
+        """
+        done: bool = await self._run_job(_Job(_checkpoint, "checkpoint", Future(), False))
+        return done
+
+    async def _run_job(self, job: _Job) -> Any:
         deadline = time.monotonic() + self.submit_timeout_s
         # Waits on the loop, not in an executor, whose own queue would not count to the deadline.
         while not self._try_put(job):
             await asyncio.sleep(min(_FULL_POLL_S, max(deadline - time.monotonic(), 0)))
             if time.monotonic() >= deadline:
                 raise WriterBusy("the database writer queue is full")
-        value: T = await asyncio.wrap_future(job.future)
-        return value
-
-    async def checkpoint(self) -> bool:
-        """Run a passive WAL checkpoint on the writer thread, outside any transaction.
-
-        Returns whether no other connection was in the way.
-        """
-        value: bool = await self.write(_checkpoint, name="checkpoint", transaction=False)
-        return value
+        return await asyncio.wrap_future(job.future)
 
     def drain(self, timeout_s: float = DRAIN_TIMEOUT_S) -> bool:
         """Stop taking ops, finish the queued ones, checkpoint and close the connection.
@@ -196,9 +197,8 @@ class Writer:
                 self._refuse(job)
         return not self._abort
 
-    def _job(self, op: WriteOp[Any], name: str | None, transaction: bool = True) -> _Job:
-        name = name or getattr(op, "__qualname__", type(op).__name__)
-        return _Job(op, name, Future(), transaction)
+    def _job(self, op: WriteOp[Any], name: str | None) -> _Job:
+        return _Job(op, name or getattr(op, "__qualname__", type(op).__name__), Future())
 
     def _try_put(self, job: _Job) -> bool:
         """Queue the job if there is room. Raises ``WriterStopped`` outside start to drain."""

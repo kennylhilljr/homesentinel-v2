@@ -1,13 +1,17 @@
 """The files in ``$HS_HOME/run``: the instance lock, the crash counter and the refusal note.
 
-Spec 3.2 steps 0, 3 and 4.
+Spec 3.2 steps 0, 3 and 4. Only the holder of the instance lock changes the other two files, so
+processes that start at the same time cannot lose or miscount a start.
 """
 
+import errno
 import fcntl
 import json
 import logging
 import os
-from contextlib import suppress
+import secrets
+import stat
+import time
 from pathlib import Path
 from typing import Any
 
@@ -49,8 +53,14 @@ class InstanceLock:
         self._descriptor: int | None = None
 
     def acquire(self) -> None:
-        descriptor = os.open(self._path, os.O_RDWR | os.O_CREAT, _FILE_MODE)
+        """Take the lock. Raises ``AlreadyRunningError``, or ``OSError`` for an unsafe file."""
+        # A link could lead to a file of the owner, which must not be truncated.
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        descriptor = os.open(self._path, flags, _FILE_MODE)
         try:
+            found = os.fstat(descriptor)
+            if not stat.S_ISREG(found.st_mode) or found.st_nlink > 1:
+                raise OSError(errno.EINVAL, "not a private regular file", str(self._path))
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             os.ftruncate(descriptor, 0)
             os.write(descriptor, f"{os.getpid()}\n".encode())
@@ -68,37 +78,29 @@ class InstanceLock:
             self._descriptor = None
 
 
-def is_locked(path: Path) -> bool:
-    """Tell whether a running instance holds the lock."""
-    try:
-        descriptor = os.open(path, os.O_RDWR)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
-    finally:
-        os.close(descriptor)
-    return False
-
-
 def _write_json(path: Path, value: object) -> None:
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _FILE_MODE)
-    with open(descriptor, "w", encoding="utf-8") as file:
-        json.dump(value, file)
-        file.flush()
-        os.fsync(file.fileno())
-    os.replace(temporary, path)
+    """Replace the file. A link at ``path`` is replaced, not followed."""
+    temporary = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    descriptor = os.open(temporary, flags, _FILE_MODE)
+    try:
+        with open(descriptor, "w", encoding="utf-8") as file:
+            json.dump(value, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _read_json(path: Path) -> dict[str, Any]:
+    """Return the content, or nothing if there is no usable one. Raises ``OSError``."""
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError):
+    except ValueError:
         _log.warning("unreadable_run_file file=%s", path.name)
         return {}
     return value if isinstance(value, dict) else {}
@@ -138,8 +140,25 @@ def remove_refusal(home: Path) -> None:
     refusal_path(home).unlink(missing_ok=True)
 
 
-def clear_hold(home: Path) -> None:
-    """Forget the crash count and the hold. ``hs service start`` calls this."""
-    with suppress(FileNotFoundError):
-        counter_path(home).unlink()
-    remove_refusal(home)
+def clear_hold(home: Path, wait_s: float = 2.0) -> None:
+    """Forget the crash count and the hold. ``hs service start`` calls this.
+
+    Raises ``AlreadyRunningError`` when an instance runs, which then has no hold.
+    """
+    if not (home / "run").is_dir():
+        return
+    lock = InstanceLock(lock_path(home))
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            lock.acquire()
+            break
+        except AlreadyRunningError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+    try:
+        counter_path(home).unlink(missing_ok=True)
+        remove_refusal(home)
+    finally:
+        lock.release()

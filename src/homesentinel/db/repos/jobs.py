@@ -10,31 +10,51 @@ CANCELLED = "cancelled at shutdown"
 INTERRUPTED = "interrupted by the end of the process"
 
 
-def start_run(job: str, started_at: int) -> WriteOp[int]:
-    """Return an op that opens a ``running`` row and returns its id."""
+class RunRecord:
+    """The row of one run. Both ops run on the writer thread, in the order they are queued.
 
-    def op(conn: sqlite3.Connection) -> WriteResult[int]:
-        cursor = conn.execute(
-            "INSERT INTO job_runs (job, started_at, status) VALUES (?, ?, 'running')",
-            (job, started_at),
-        )
-        assert cursor.lastrowid is not None  # noqa: S101  (set by every successful INSERT)
-        return WriteResult(cursor.lastrowid)
+    ``finish`` may be queued before ``start`` has run, and writes the whole row if ``start``
+    never did.
+    """
 
-    return op
+    def __init__(self, job: str, started_at: int) -> None:
+        self._job = job
+        self._started_at = started_at
+        self._row_id: int | None = None
+        self._finished = False
 
+    def start(self) -> WriteOp[None]:
+        """Return an op that opens a ``running`` row."""
 
-def finish_run(run_id: int, status: str, finished_at: int, detail: str | None) -> WriteOp[None]:
-    """Return an op that records how a run ended."""
+        def op(conn: sqlite3.Connection) -> WriteResult[None]:
+            if not self._finished:
+                self._row_id = conn.execute(
+                    "INSERT INTO job_runs (job, started_at, status) VALUES (?, ?, 'running')",
+                    (self._job, self._started_at),
+                ).lastrowid
+            return WriteResult(None)
 
-    def op(conn: sqlite3.Connection) -> WriteResult[None]:
-        conn.execute(
-            "UPDATE job_runs SET status = ?, finished_at = ?, detail = ? WHERE id = ?",
-            (status, finished_at, detail, run_id),
-        )
-        return WriteResult(None)
+        return op
 
-    return op
+    def finish(self, status: str, finished_at: int, detail: str | None) -> WriteOp[None]:
+        """Return an op that records how the run ended."""
+
+        def op(conn: sqlite3.Connection) -> WriteResult[None]:
+            self._finished = True
+            updated = conn.execute(
+                "UPDATE job_runs SET status = ?, finished_at = ?, detail = ?"
+                " WHERE id = ? AND job = ? AND started_at = ?",
+                (status, finished_at, detail, self._row_id, self._job, self._started_at),
+            ).rowcount
+            if not updated:
+                conn.execute(
+                    "INSERT INTO job_runs (job, started_at, finished_at, status, detail)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (self._job, self._started_at, finished_at, status, detail),
+                )
+            return WriteResult(None)
+
+        return op
 
 
 def close_interrupted(now: int) -> WriteOp[None]:
