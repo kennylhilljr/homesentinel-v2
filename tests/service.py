@@ -3,6 +3,8 @@
 import os
 import secrets
 import socket
+import subprocess
+import sys
 import tempfile
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -38,12 +40,45 @@ def _unix_sockets_forbidden() -> bool:
     return False
 
 
+def _lsof_sees_us(whole_system: bool) -> bool:
+    """Tell whether ``lsof`` shows a TCP connection of this very process.
+
+    A sandbox can hide the sockets of every process, and then no code can find who owns one. This
+    asks the system tool itself, so an error in ``runtime/peer.py`` does not turn into a skip.
+    """
+    if sys.platform != "darwin":
+        return True
+    with (
+        socket.create_server(("127.0.0.1", 0)) as server,
+        socket.create_connection(server.getsockname()) as client,
+    ):
+        place = f"-iTCP@127.0.0.1:{client.getsockname()[1]}"
+        only = [] if whole_system else ["-a", "-p", str(os.getpid())]
+        done = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", *only, place, "-Fp"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    return f"p{os.getpid()}" in done.stdout.splitlines()
+
+
 # The CI jobs on GitHub must always run these tests, so there a refusal is a failure.
+_MAY_SKIP = not os.environ.get("GITHUB_ACTIONS")
+_NO_UNIX = _unix_sockets_forbidden()
 needs_unix_sockets = pytest.mark.skipif(
-    not os.environ.get("GITHUB_ACTIONS") and _unix_sockets_forbidden(),
-    reason="the sandbox of this process forbids Unix sockets",
+    _MAY_SKIP and _NO_UNIX, reason="the sandbox of this process forbids Unix sockets"
+)
+needs_tcp_owners = pytest.mark.skipif(
+    _MAY_SKIP and not _lsof_sees_us(True), reason="the system hides who owns a TCP connection"
+)
+needs_socket_list = pytest.mark.skipif(
+    _MAY_SKIP and not _lsof_sees_us(False), reason="the system hides the sockets of a process"
 )
 KINDS = [pytest.param("unix", marks=needs_unix_sockets), "tcp"]
+# For the tests in which the peer must be found, not only refused.
+PEER_KINDS = [KINDS[0], pytest.param("tcp", marks=needs_tcp_owners)]
+DEFAULT_KIND = "tcp" if _NO_UNIX else "unix"  # as in the settings, where that is possible
 
 
 def free_ports(count: int) -> list[int]:
@@ -152,7 +187,7 @@ class Service:
 
 
 @asynccontextmanager
-async def service_folder(root: Path, kind: str = "tcp") -> AsyncIterator[Service]:
+async def service_folder(root: Path, kind: str = DEFAULT_KIND) -> AsyncIterator[Service]:
     """Prepare a service, which the test starts, and stop it at the end."""
     # The folders of pytest can be longer than a socket path may be.
     with tempfile.TemporaryDirectory(prefix="hs") as short:
@@ -164,7 +199,7 @@ async def service_folder(root: Path, kind: str = "tcp") -> AsyncIterator[Service
 
 
 @asynccontextmanager
-async def running_service(root: Path, kind: str = "tcp") -> AsyncIterator[Service]:
+async def running_service(root: Path, kind: str = DEFAULT_KIND) -> AsyncIterator[Service]:
     async with service_folder(root, kind) as service:
         await service.start()
         yield service

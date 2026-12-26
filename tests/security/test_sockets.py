@@ -20,6 +20,7 @@ from tests.service import (
     KINDS,
     SITE,
     listener_environ,
+    needs_socket_list,
     needs_unix_sockets,
     running_service,
     service_folder,
@@ -69,6 +70,7 @@ def short() -> Iterator[Path]:
 
 
 @pytest.mark.at("AT-PLAT-01")
+@needs_socket_list
 @pytest.mark.parametrize("kind", KINDS)
 def test_at_plat_01_the_only_listeners(tmp_path: Path, short: Path, kind: str) -> None:
     home = tmp_path / "hs"
@@ -101,6 +103,7 @@ def test_at_plat_01_the_only_listeners(tmp_path: Path, short: Path, kind: str) -
         process.wait()
 
 
+@needs_socket_list
 def test_the_socket_list_sees_a_wide_listener() -> None:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

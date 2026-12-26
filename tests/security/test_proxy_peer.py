@@ -22,7 +22,16 @@ from homesentinel.runtime.lifecycle import FAKE_PEER_PID, Lifecycle, Options, St
 from homesentinel.runtime.notify import RecordingNotifier
 from homesentinel.runtime.peer import Connection, ListenerKind, PeerProblem
 from homesentinel.secrets.redact import Redactor
-from tests.service import HOSTNAME, IDENTITY, KINDS, Service, code, running_service, service_folder
+from tests.service import (
+    HOSTNAME,
+    IDENTITY,
+    KINDS,
+    PEER_KINDS,
+    Service,
+    code,
+    running_service,
+    service_folder,
+)
 
 STATUS = "/api/v1/status"
 TEAM = "ABCDE12345"
@@ -60,7 +69,7 @@ async def ask_from_another_process(service: Service, headers: dict[str, str]) ->
 
 
 @pytest.mark.at("AT-PLAT-35")
-@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("kind", PEER_KINDS)
 async def test_at_plat_35_another_process_is_unauthenticated(tmp_path: Path, kind: str) -> None:
     async with running_service(tmp_path, kind) as service:
         assert await ask_from_another_process(service, IDENTITY) == [401, "unauthenticated"]
@@ -235,7 +244,7 @@ def test_a_local_connection_is_never_verified() -> None:
 # Finding the process, on the real system.
 
 
-@pytest.fixture(params=KINDS)
+@pytest.fixture(params=PEER_KINDS)
 def accepted(request: pytest.FixtureRequest) -> Iterator[tuple[int, socket.socket]]:
     """A connection from a child process: its id, and the end of the server."""
     connect = (
