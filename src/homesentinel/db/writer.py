@@ -80,6 +80,12 @@ class _Job:
     op: WriteOp[Any]
     name: str
     future: Future[Any]
+    transaction: bool = True  # False only for the checkpoint
+
+
+def _checkpoint(conn: sqlite3.Connection) -> WriteResult[bool]:
+    busy = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()[0]
+    return WriteResult(not busy)
 
 
 class Writer:
@@ -147,15 +153,26 @@ class Writer:
 
         Cancelling the wait drops an op that has not started. A running op still completes.
         """
-        job = self._job(op, name)
+        value: T = await self._run_job(self._job(op, name))
+        return value
+
+    async def checkpoint(self) -> bool:
+        """Run a passive WAL checkpoint on the writer thread, outside any transaction.
+
+        Returns whether no other connection was in the way. SQLite refuses a checkpoint inside a
+        transaction; this is the only job without one.
+        """
+        done: bool = await self._run_job(_Job(_checkpoint, "checkpoint", Future(), False))
+        return done
+
+    async def _run_job(self, job: _Job) -> Any:
         deadline = time.monotonic() + self.submit_timeout_s
         # Waits on the loop, not in an executor, whose own queue would not count to the deadline.
         while not self._try_put(job):
             await asyncio.sleep(min(_FULL_POLL_S, max(deadline - time.monotonic(), 0)))
             if time.monotonic() >= deadline:
                 raise WriterBusy("the database writer queue is full")
-        value: T = await asyncio.wrap_future(job.future)
-        return value
+        return await asyncio.wrap_future(job.future)
 
     def drain(self, timeout_s: float = DRAIN_TIMEOUT_S) -> bool:
         """Stop taking ops, finish the queued ones, checkpoint and close the connection.
@@ -233,7 +250,10 @@ class Writer:
             return
         started = time.monotonic()
         try:
-            value, events = self._transact(conn, job.op)
+            if job.transaction:
+                value, events = self._transact(conn, job.op)
+            else:
+                value, events = job.op(conn).value, []
         except BaseException as error:
             # The caller gets every failure; the writer thread must outlive all of them.
             self._log_if_slow(job.name, started)

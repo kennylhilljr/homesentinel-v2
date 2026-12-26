@@ -494,3 +494,25 @@ def test_a_writer_that_cannot_open_the_database_fails_to_start(tmp_path: Path) -
     with pytest.raises(WriterStopped):
         writer.submit(_insert(1))
     assert writer.drain(1)
+
+
+async def test_only_the_checkpoint_runs_outside_a_transaction(tmp_path: Path) -> None:
+    path = tmp_path / "hs.db"
+    with closing(open_read_write(path)) as conn:
+        for statement in SCHEMA:
+            conn.execute(statement)
+    published: list[CommittedEvent] = []
+    writer = Writer(path, publish=published.extend)
+    writer.start()
+    try:
+        ordinary: Any = writer.write
+        with pytest.raises(TypeError):
+            await ordinary(_insert(1, _event()), transaction=False)
+        assert await writer.write(lambda conn: WriteResult(conn.in_transaction))
+        await writer.write(_insert(2, _event()))
+        assert [event.payload for event in published] == [{"n": 0}]
+        assert await writer.checkpoint()
+    finally:
+        writer.drain()
+    with closing(open_read_only(path)) as conn:
+        assert [row["n"] for row in conn.execute("SELECT n FROM item")] == [2]
