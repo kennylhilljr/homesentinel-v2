@@ -1,0 +1,565 @@
+"""Recording, sanitizing and replay of fixtures (spec 4.6)."""
+
+import hashlib
+import json
+import sys
+import time
+from base64 import b64decode, b64encode
+from collections.abc import Mapping
+from contextlib import closing
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+import pytest
+
+from homesentinel.adapters.fixtures import (
+    Exchange,
+    FixtureError,
+    FixtureRecorder,
+    RecordingTransport,
+    ReplayTransport,
+    Sanitizer,
+    SshResult,
+    load_scenario,
+    recording_ssh,
+    replay_ssh,
+)
+from homesentinel.adapters.registry import AdapterEntry
+from homesentinel.db.connection import open_read_write
+from homesentinel.db.migrate import migrate
+from homesentinel.runtime.lockfile import InstanceLock, lock_path
+from homesentinel.secrets.memory import MemorySecretStore
+from homesentinel.secrets.redact import Redactor
+from homesentinel.timeutil import ManualClock
+
+ROOT = Path(__file__).parents[2]
+PHRASE = "correct horse/battery+staple"
+MAC = "11:22:33:44:55:66"
+OTHER_MAC = "aa:bb:cc:dd:ee:ff"
+PUBLIC = "8.8.4.4"
+OTHER_PRIVATE = ".".join(["192", "168", "7", "9"])
+
+
+def pseudonym(mac: str) -> str:
+    digest = hashlib.sha256(f"hs-fixture:{mac}".encode()).hexdigest()
+    return f"{mac[:9]}{digest[:2]}:{digest[2:4]}:{digest[4:6]}"
+
+
+@pytest.fixture
+def tools(monkeypatch: pytest.MonkeyPatch) -> dict[str, ModuleType]:
+    monkeypatch.syspath_prepend(str(ROOT / "tools"))
+    import record_fixtures
+    import scan_secrets
+
+    return {"record": record_fixtures, "scan": scan_secrets}
+
+
+@pytest.fixture
+def redactor() -> Redactor:
+    redactor = Redactor()
+    redactor.register("router/password", PHRASE)
+    return redactor
+
+
+def sanitizer(redactor: Redactor, integration: str = "router", **more: str) -> Sanitizer:
+    values = {
+        "subnet": "192.0.2.0/24",
+        "gateway": "192.0.2.254",
+        "fixture_subnet": "10.77.0.0/24",
+    } | more
+    return Sanitizer(redactor, integration=integration, **values)
+
+
+def clean(data: Any, redactor: Redactor, integration: str = "router") -> Any:
+    exchange = Exchange("x", {"command": "x", "params": {}}, {"json": data})
+    return sanitizer(redactor, integration).exchange(exchange)[0].response["json"]
+
+
+# Step 1: registered values.
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        PHRASE,
+        b64encode(PHRASE.encode()).decode(),
+        quote(PHRASE, safe=""),
+        PHRASE.encode().hex(),
+    ],
+)
+def test_registered_values_go_in_every_form(redactor: Redactor, form: str) -> None:
+    shown = json.dumps(clean({"note": f"got {form} back", form: 1, "list": [form]}, redactor))
+    assert form not in shown
+    assert shown.count("REDACTED") == 3
+    assert "router/password" not in shown
+    assert "[" not in shown.replace('["REDACTED"]', "")
+
+
+# Step 2: names.
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["stok", "sysauth", "sid", "csrf", "Authorization", "Set-Cookie", "password", "serial_number",
+     "serialNumber", "sn", "imei", "accessToken", "wpa_key", "key"],
+)  # fmt: skip
+def test_denied_fields_go_whatever_they_hold(redactor: Redactor, name: str) -> None:
+    for value in ("plain", 123456, ["plain"], {"a": "plain"}):
+        assert clean({name: value}, redactor) == {name: "REDACTED"}
+    # Presence and emptiness are part of the shape.
+    for empty in (None, "", [], {}):
+        assert clean({name: empty}, redactor) == {name: empty}
+
+
+def test_denied_fields_go_in_text(redactor: Redactor) -> None:
+    text = "wireless.@wifi-iface[0].key='open sesame'\nIMEI: 490154203237518\nserial=A1B2 up=1"
+    assert sanitizer(redactor).text(text) == (
+        "wireless.@wifi-iface[0].key='REDACTED'\nIMEI: REDACTED\nserial=REDACTED up=1"
+    )
+
+
+def test_the_encrypted_part_of_a_deco_call_goes(redactor: Redactor) -> None:
+    assert clean({"sign": "ab12", "data": "c2VjcmV0"}, redactor, "deco") == {
+        "sign": "REDACTED",
+        "data": "REDACTED",
+    }
+    assert clean({"data": {"x": 1}}, redactor, "deco") == {"data": {"x": 1}}
+
+
+# Step 3: MAC addresses.
+
+
+def test_macs_keep_the_vendor_and_map_the_same_way_everywhere(redactor: Redactor) -> None:
+    new = pseudonym(MAC)
+    assert new.startswith("11:22:33:") and new != MAC
+    one, two = sanitizer(redactor), sanitizer(redactor, "deco")
+    assert one.text(f"lladdr {MAC} REACHABLE") == f"lladdr {new} REACHABLE"
+    assert two.text(f"at {MAC}") == f"at {new}"
+    bare = MAC.replace(":", "")
+    assert one.text(f"dhcp.hs_{bare}.dns='1'") == f"dhcp.hs_{new.replace(':', '')}.dns='1'"
+    assert one.text(f"id {bare}") == f"id {new.replace(':', '')}"  # known by now
+
+
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        (OTHER_MAC.upper().replace(":", "-"), pseudonym(OTHER_MAC).upper().replace(":", "-")),
+        (quote(OTHER_MAC, safe=""), quote(pseudonym(OTHER_MAC), safe="")),
+        ("aabb.ccdd.eeff", pseudonym(OTHER_MAC)),
+        (
+            ":".join("abc123"),
+            pseudonym(":".join(f"0{digit}" for digit in "abc123")),
+        ),  # how `arp -an` prints it
+        (f"01:{OTHER_MAC}", "REDACTED"),  # a client identifier
+        ("ff:ff:ff:ff:ff:ff", "ff:ff:ff:ff:ff:ff"),
+        ("12:34:56", "12:34:56"),
+    ],
+)
+def test_macs_in_other_notations(redactor: Redactor, written: str, expected: str) -> None:
+    assert sanitizer(redactor).text(f"at {written} on en0") == f"at {expected} on en0"
+
+
+def test_a_mac_without_separators_is_known_by_its_name(redactor: Redactor) -> None:
+    new = pseudonym(OTHER_MAC).replace(":", "")
+    assert clean({"mac": "AABBCCDDEEFF", "count": "123456789012"}, redactor) == {
+        "mac": new.upper(),
+        "count": "123456789012",
+    }
+
+
+# Step 4: IP addresses.
+
+
+def test_addresses_move_to_the_documented_networks(redactor: Redactor) -> None:
+    text = (
+        f"gw 192.0.2.254 a 192.0.2.17 first 192.0.2.1 net 192.0.2.0/24 all 192.0.2.255 "
+        f"wan {PUBLIC} vpn {OTHER_PRIVATE} again {PUBLIC} mask 255.255.255.0 me 127.0.0.1"
+    )
+    assert sanitizer(redactor).text(text) == (
+        "gw 10.77.0.1 a 10.77.0.17 first 10.77.0.254 net 10.77.0.0/24 all 10.77.0.255 "
+        "wan 203.0.113.1 vpn 198.51.100.1 again 203.0.113.1 mask 255.255.255.0 me 127.0.0.1"
+    )
+
+
+def test_hosts_of_a_larger_subnet_stay_apart(redactor: Redactor) -> None:
+    large = sanitizer(redactor, subnet="172.32.0.0/16", gateway="172.32.0.1")
+    addresses = [f"172.32.{net}.{host}" for net in (0, 1, 2) for host in (0, 1, 9, 255)]
+    new = [large.text(address) for address in addresses]
+    assert len(set(new)) == len(new)
+    assert all(address.startswith("10.77.0.") for address in new)
+    assert new[1] == "10.77.0.1"
+    with pytest.raises(FixtureError, match="more hosts"):
+        for host in range(256):
+            large.text(f"172.32.3.{host}")
+
+
+def test_ipv6_addresses_go(redactor: Redactor) -> None:
+    link = "fe" + "80::1322:33ff:fe44:5566"
+    text = sanitizer(redactor).text(f"{link} dev br-lan; 2600:1:2:3::4; ::1; {link}")
+    assert text == "2001:db8::1 dev br-lan; 2001:db8::2; ::1; 2001:db8::1"
+
+
+def test_a_firmware_version_is_no_address(redactor: Redactor) -> None:
+    assert clean({"firmware_version": "1.6.4.2"}, redactor) == {"firmware_version": "1.6.4.2"}
+
+
+# Step 5: names of people, devices and networks.
+
+
+def test_names_become_stable_placeholders(redactor: Redactor) -> None:
+    data = {
+        "hostname": "kens-tv", "nickname": "Ken's TV", "ssid": "The Smiths", "ssid_5g": "Smiths 5",
+        "bssid": OTHER_MAC, "username": "ken@example.com", "cell_id": 123456, "pci": 77,
+        "nci": "99887766", "note": "kens-tv joined The Smiths, ask ken@example.com",
+        "clients": [{"name": "kens-tv"}, {"name": "phone"}],
+    }  # fmt: skip
+    assert clean(data, redactor) == {
+        "hostname": "host-01", "nickname": "host-02", "ssid": "ssid-1", "ssid_5g": "ssid-2",
+        "bssid": pseudonym(OTHER_MAC), "username": "user@example.invalid", "cell_id": 1, "pci": 1,
+        "nci": "cell-2", "note": "host-01 joined ssid-1, ask user@example.invalid",
+        "clients": [{"name": "host-01"}, {"name": "host-03"}],
+    }  # fmt: skip
+
+
+def test_public_names_of_a_speed_test_stay(redactor: Redactor) -> None:
+    line = {"type": "result", "server": {"host": "speed.example.net", "name": "Example"}}
+    line |= {"interface": {"name": "wwan0", "externalIp": PUBLIC}}
+    text = sanitizer(redactor).text("starting\n" + json.dumps(line))
+    line["interface"]["externalIp"] = "203.0.113.1"
+    assert text.startswith("starting\n")
+    assert json.loads(text.split("\n")[1]) == line
+
+
+def test_a_deco_name_stays_encoded(redactor: Redactor) -> None:
+    name = b64encode(b"Kens laptop").decode()
+    new = clean({"name": name}, redactor, "deco")["name"]
+    assert b64decode(new) == b"host-01"
+
+
+def test_leases_and_reservations(redactor: Redactor) -> None:
+    one = sanitizer(redactor)
+    leases = (
+        f"1700000000 {MAC} 192.0.2.17 kens-tv 01:{MAC}\n"
+        f"1700000001 {OTHER_MAC} 192.0.2.18 * *\n"
+        "duid 0001000112345678aabbccddeeff\n"
+    )
+    assert one.text(leases) == (
+        f"1700000000 {pseudonym(MAC)} 10.77.0.17 host-01 id-1\n"
+        f"1700000001 {pseudonym(OTHER_MAC)} 10.77.0.18 * *\n"
+        "duid REDACTED\n"
+    )
+    uci = (
+        f"dhcp.tv=host\ndhcp.tv.mac='{MAC} {OTHER_MAC}'\ndhcp.tv.name='kens-tv'\n"
+        "dhcp.cfg0a1b2c=host\ndhcp.cfg0a1b2c.name='My phone'\ndhcp.lan.start='100'"
+    )
+    assert one.text(uci) == (
+        f"dhcp.section_1=host\ndhcp.section_1.mac='{pseudonym(MAC)} {pseudonym(OTHER_MAC)}'\n"
+        "dhcp.section_1.name='host-01'\n"
+        "dhcp.cfg0a1b2c=host\ndhcp.cfg0a1b2c.name='host-02'\ndhcp.lan.start='100'"
+    )
+
+
+def test_an_address_under_a_name_is_replaced_once(redactor: Redactor) -> None:
+    text = f"host=192.0.2.17 mac: {MAC}\nname='192.0.2.18'"
+    assert sanitizer(redactor).text(text) == (
+        f"host=10.77.0.17 mac: {pseudonym(MAC)}\nname='10.77.0.18'"
+    )
+
+
+@pytest.mark.parametrize("part", ["a", "a:", "aa:", "aa-", "1.", "aaaa.", "x=", "name='", "::"])
+def test_long_input_takes_no_long_time(redactor: Redactor, part: str) -> None:
+    started = time.monotonic()
+    sanitizer(redactor).text(part * 20_000)
+    assert time.monotonic() - started < 5  # a pattern that backtracks needs minutes
+
+
+def test_names_in_prose_go_to_the_end_of_the_line(redactor: Redactor) -> None:
+    text = "Name:   Ken's big TV\nSSID: The Smiths\nmode: ap\nssid=The Smiths"
+    assert sanitizer(redactor).text(text) == "Name:   host-01\nSSID: ssid-1\nmode: ap\nssid=ssid-1"
+
+
+# Recording and step 6.
+
+
+@pytest.fixture
+def recorder(tmp_path: Path, redactor: Redactor, tools: dict[str, ModuleType]) -> FixtureRecorder:
+    return FixtureRecorder(
+        root=tmp_path / "fixtures",
+        integration="router",
+        scenario="basic",
+        sanitizer=sanitizer(redactor),
+        redactor=redactor,
+        scan=tools["scan"].scan_text,
+        adapter_version="2.0.0",
+        clock=ManualClock(1_800_000_000_000),
+    )
+
+
+async def ssh(command: str, params: Mapping[str, str]) -> SshResult:
+    return SshResult(0, f"192.0.2.17 dev br-lan lladdr {MAC} STALE\n", f"asked for {PHRASE}")
+
+
+async def test_an_ssh_session_is_recorded_and_replayed(
+    recorder: FixtureRecorder, tools: dict[str, ModuleType]
+) -> None:
+    run = recording_ssh(ssh, recorder)
+    real = await run("neigh_probe", {"mac": MAC, "ip": "192.0.2.17"})
+    assert MAC in real.stdout  # the adapter gets the real answer
+    assert not recorder.root.exists()  # and nothing is on the disk yet
+
+    [path] = recorder.save()
+    assert path == recorder.root / "router/basic/001-neigh_probe.json"
+    new = pseudonym(MAC)
+    stdout = f"10.77.0.17 dev br-lan lladdr {new} STALE\n"
+    assert json.loads(path.read_text()) == {
+        "meta": {
+            "integration": "router",
+            "operation": "neigh_probe",
+            "recorded_at": "2027-01-15T08:00:00.000Z",
+            "adapter_version": "2.0.0",
+            "firmware": None,
+            "macs": [new],
+        },
+        "request": {"command": "neigh_probe", "params": {"mac": new, "ip": "10.77.0.17"}},
+        "response": {"exit_status": 0, "stdout": stdout, "stderr": "asked for REDACTED"},
+    }
+    assert tools["scan"].scan_path(recorder.root) == (1, [])
+
+    replay = replay_ssh(load_scenario(path.parent))
+    for _ in range(2):  # the last answer repeats
+        result = await replay("neigh_probe", {"mac": new, "ip": "10.77.0.17"})
+        assert result == SshResult(0, stdout, "asked for REDACTED")
+    with pytest.raises(FixtureError, match="no answer to whoami"):
+        await replay("whoami", {})
+
+
+async def test_an_http_session_is_recorded_and_replayed(recorder: FixtureRecorder) -> None:
+    token = "ab" * 16
+    polls = iter(["online", "offline"])
+
+    def device(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/login"):
+            assert request.content == b"password=correct+horse%2Fbattery%2Bstaple"
+            cookies = [("Set-Cookie", f"sysauth={token}; path=/"), ("Set-Cookie", "a=b")]
+            return httpx.Response(200, json={"stok": token}, headers=cookies)
+        return httpx.Response(200, json={"clients": [{"mac": MAC, "state": next(polls)}]})
+
+    transport = RecordingTransport(httpx.MockTransport(device), recorder)
+    async with httpx.AsyncClient(transport=transport, base_url="http://192.0.2.254") as client:
+        login = await client.post("/login", data={"password": PHRASE})
+        assert login.headers.get_list("set-cookie") == [f"sysauth={token}; path=/", "a=b"]
+        stok = login.json()["stok"]
+        for _ in range(2):
+            answer = await client.get(f"/;stok={stok}/admin/clients", params={"form": "list"})
+            assert answer.json()["clients"][0]["mac"] == MAC
+
+    paths = recorder.save()
+    assert [path.name for path in paths] == [
+        "001-post-login.json",
+        "002-get-clients.json",
+        "003-get-clients.json",
+    ]
+    text = "".join(path.read_text() for path in paths)
+    for real in (token, MAC, "192.0.2", "horse", "sysauth"):
+        assert real not in text
+    assert json.loads(paths[1].read_text())["request"]["path"] == "/;stok=REDACTED/admin/clients"
+
+    replay = ReplayTransport(load_scenario(recorder.folder))
+    async with httpx.AsyncClient(transport=replay, base_url="http://10.77.0.1") as client:
+        stok = (await client.post("/login", data={"password": "any"})).json()["stok"]
+        url = f"/;stok={stok}/admin/clients?form=list"
+        states = [(await client.get(url)).json()["clients"][0]["state"] for _ in range(3)]
+        assert states == ["online", "offline", "offline"]
+        with pytest.raises(FixtureError):
+            await client.get("/other")
+        with pytest.raises(FixtureError):
+            await client.post("/login", data={"user": "any"})
+
+
+async def test_calls_to_one_address_are_told_apart_by_their_body(
+    recorder: FixtureRecorder,
+) -> None:
+    def device(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"result": json.loads(request.content)["method"]})
+
+    transport = RecordingTransport(httpx.MockTransport(device), recorder)
+    async with httpx.AsyncClient(transport=transport, base_url="http://192.0.2.254") as client:
+        for method in ("system", "cell"):
+            await client.post("/api", json={"method": method})
+    recorder.save()
+    replay = ReplayTransport(load_scenario(recorder.folder))
+    async with httpx.AsyncClient(transport=replay, base_url="http://10.77.0.1") as client:
+        answer = await client.post("/api", json={"method": "cell"})
+        assert answer.json() == {"result": "cell"}
+
+
+def test_what_turns_up_late_is_removed_from_earlier_exchanges(
+    recorder: FixtureRecorder, redactor: Redactor
+) -> None:
+    request = {"command": "x", "params": {}}
+    recorder.add(Exchange("first", request, {"stdout": "kens-tv said late-secret-value"}))
+    recorder.add(Exchange("second", request, {"json": {"hostname": "kens-tv"}}))
+    redactor.register("deco/password", "late-secret-value")
+    first = json.loads(recorder.save()[0].read_text())
+    assert first["response"]["stdout"] == "host-01 said REDACTED"
+
+
+def test_a_finding_stops_the_whole_recording(recorder: FixtureRecorder) -> None:
+    token = "ghp_" + "a1B2" * 9
+    request = {"command": "x", "params": {}}
+    recorder.add(Exchange("first", request, {"stdout": "fine"}))
+    recorder.add(Exchange("second", request, {"stdout": f"value {token}"}))
+    with pytest.raises(FixtureError, match="github-token") as caught:
+        recorder.save()
+    assert token not in str(caught.value)
+    assert not recorder.root.exists()
+
+
+def test_a_registered_value_that_only_the_whole_file_shows_stops_it(
+    recorder: FixtureRecorder, redactor: Redactor
+) -> None:
+    redactor.register("deco/password", '"stdout": "a')
+    recorder.add(Exchange("x", {"command": "x", "params": {}}, {"stdout": "a"}))
+    with pytest.raises(FixtureError, match="registered secret"):
+        recorder.save()
+    assert not recorder.root.exists()
+
+
+def test_a_scenario_is_never_overwritten(recorder: FixtureRecorder) -> None:
+    with pytest.raises(FixtureError, match="nothing was recorded"):
+        recorder.save()
+    recorder.add(Exchange("x", {"command": "x", "params": {}}, {"stdout": "a"}))
+    recorder.save()
+    with pytest.raises(FixtureError, match="exists already"):
+        recorder.save()
+
+
+@pytest.mark.parametrize("content", [b"\xff\x00\x80", b"a=1&a=2"])
+async def test_a_body_that_cannot_be_sanitized_is_refused(
+    recorder: FixtureRecorder, content: bytes
+) -> None:
+    transport = RecordingTransport(httpx.MockTransport(lambda _: httpx.Response(200)), recorder)
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(FixtureError):
+            await client.post(
+                "http://192.0.2.1/x",
+                content=content,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+    assert recorder.exchanges == []
+
+
+@pytest.mark.parametrize("name", ["../x", "", "a/b", "A b"])
+def test_names_cannot_leave_the_folder(recorder: FixtureRecorder, name: str) -> None:
+    with pytest.raises(FixtureError):
+        FixtureRecorder(
+            recorder.root, "router", name, recorder.sanitizer, recorder.redactor, recorder.scan, "2"
+        )
+
+
+# The command line.
+
+
+@pytest.mark.parametrize("variable", ["CI", "GITHUB_ACTIONS"])
+def test_recording_is_refused_in_ci(
+    tools: dict[str, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    variable: str,
+) -> None:
+    record = tools["record"]
+    monkeypatch.setattr(record, "record", None)  # must not be reached
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv(variable, "true")
+    assert record.main(["router", "--scenario", "probe"]) == 2
+    assert "never recorded in CI" in capsys.readouterr().err
+
+
+def test_recording_is_refused_away_from_the_mac(tools: dict[str, ModuleType]) -> None:
+    refusal = tools["record"].refusal
+    assert "Mac" in refusal({}, "linux")
+    assert refusal({"CI": "false"}, "darwin") is None
+
+
+class ProbeAdapter:
+    name = "deco"
+
+    async def start(self, ctx: Any) -> None:
+        self.ctx = ctx
+
+    async def stop(self) -> None: ...
+
+    async def login(self) -> None:
+        password = await self.ctx.secret("password")
+        await self.ctx.http.post("http://192.0.2.9/login", json={"password": password})
+
+    async def probe(self) -> None:
+        await self.ctx.ensure_login()
+        await self.ctx.http.get("http://192.0.2.9/nodes")
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    module = ModuleType("planted_deco.adapter")
+    module.create = lambda build: ProbeAdapter()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "planted_deco", ModuleType("planted_deco"))
+    monkeypatch.setitem(sys.modules, "planted_deco.adapter", module)
+    folder = tmp_path / "hs"
+    for name in ("data", "run"):
+        (folder / name).mkdir(parents=True)
+    with closing(open_read_write(folder / "data/homesentinel.db")) as conn:
+        migrate(conn, tmp_path / "backups")
+    (folder / "settings.toml").write_text(
+        '[site]\nsubnet = "192.0.2.0/24"\n[router]\nhost = "192.0.2.254"\n'
+        '[deco]\nlocal_endpoint = "http://192.0.2.9"\nlogin_budget_per_hour = 1\n'
+    )
+    return {"HOME": str(tmp_path), "HS_HOME": str(folder)}
+
+
+async def test_the_recorder_shares_the_login_budget_of_the_service(
+    tools: dict[str, ModuleType], home: dict[str, str], tmp_path: Path
+) -> None:
+    contacts: list[str] = []
+
+    def device(request: httpx.Request) -> httpx.Response:
+        contacts.append(request.url.path)
+        return httpx.Response(200, json={"nodes": [{"mac": MAC, "nickname": "Attic"}]})
+
+    async def record(scenario: str, root: str) -> list[Path]:
+        files: list[Path] = await tools["record"].record(
+            "deco",
+            scenario,
+            environ=home,
+            secrets=lambda redactor: MemorySecretStore(
+                {"deco/password": PHRASE}, on_read=redactor.register
+            ),
+            root=tmp_path / root,
+            entries=[AdapterEntry("deco", "planted_deco", "deco", ("password",))],
+            network=lambda: httpx.MockTransport(device),
+        )
+        return files
+
+    refused = tools["record"].RecordingError
+    lock = InstanceLock(lock_path(Path(home["HS_HOME"])))
+    lock.acquire()
+    with pytest.raises(refused, match="stop it first"):
+        await record("probe", "one")
+    lock.release()
+    with pytest.raises(refused, match="only these scenarios: probe"):
+        await record("other", "one")
+    assert contacts == []
+
+    files = await record("probe", "one")
+    assert [path.name for path in files] == ["001-post-login.json", "002-get-nodes.json"]
+    text = "".join(path.read_text() for path in files)
+    assert PHRASE not in text and MAC not in text and "Attic" not in text
+    assert tools["scan"].scan_path(tmp_path / "one") == (2, [])
+
+    with pytest.raises(Exception, match="budget"):
+        await record("probe", "two")
+    assert contacts == ["/login", "/nodes"]
+    assert not (tmp_path / "two").exists()

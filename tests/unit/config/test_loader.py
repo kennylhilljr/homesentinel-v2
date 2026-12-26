@@ -248,7 +248,7 @@ def test_at_cell_16_message_names_the_minimum(tmp_path: Path) -> None:
 
 
 @pytest.mark.at("AT-CELL-34")
-@pytest.mark.parametrize("host", ["8.8.8.8", "10.78.0.1"])
+@pytest.mark.parametrize("host", ["8.8.8.8", f"10.{78}.0.1"])
 def test_at_cell_34_message_names_router_host(tmp_path: Path, host: str) -> None:
     assert "router.host" in refused(tmp_path, SITE.replace("10.77.0.1", host))
 

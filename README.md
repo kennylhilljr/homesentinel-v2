@@ -17,6 +17,18 @@ v2 is a rebuild of [HomeSentinel v1](https://github.com/kennylhilljr/homesentine
 | [Acceptance test plan v1](docs/test-plan/TEST-PLAN-v1.md) | every acceptance test, traced to requirements |
 | [ADRs](docs/adr/) | accepted architecture decisions |
 
+## Development
+
+Install the pre-commit hook once in each clone. It refuses a commit that would add a secret, a private address or a real MAC address:
+
+```bash
+git config core.hooksPath tools/hooks
+```
+
+CI runs the same scan over the whole repository: `uv run python tools/scan_secrets.py .`. A finding names the file, the line and the rule, and never shows the value. Tests that need such a value build it at run time.
+
+Tests replay sanitized exchanges from [`fixtures/`](fixtures/README.md). `bash tools/ci.sh` runs every check.
+
 ## Principles
 
 - Nothing listens on the internet. Remote access is over a private overlay network only.

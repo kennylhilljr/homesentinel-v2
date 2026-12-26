@@ -1,0 +1,296 @@
+"""The adapter registry (spec 3.2 step 10 and 4.6)."""
+
+import sys
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import closing
+from importlib import import_module
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import httpx
+import pytest
+
+from homesentinel.adapters import registry
+from homesentinel.adapters.base import AdapterError
+from homesentinel.adapters.fixtures import FixtureError, load_scenario
+from homesentinel.adapters.registry import ADAPTERS, AdapterEntry, AdapterRegistry, build_registry
+from homesentinel.adapters.runner import HealthRecord
+from homesentinel.config.schema import Settings
+from homesentinel.db.connection import ReadPool, open_read_only, open_read_write
+from homesentinel.db.migrate import migrate
+from homesentinel.db.repos.integrations import SqlIntegrationStorage
+from homesentinel.db.writer import Writer
+from homesentinel.runtime.lifecycle import Lifecycle, Options, ServiceState
+from homesentinel.runtime.notify import RecordingNotifier
+from homesentinel.secrets.memory import MemorySecretStore
+from homesentinel.secrets.redact import Redactor
+
+ROOT = Path(__file__).parents[2]
+FIXTURE = '{"meta": {"operation": "x"}, "request": {}, "response": {}}'
+
+# The suite over the registry.
+
+
+def registry_problems(entries: Sequence[AdapterEntry], root: Path = ROOT) -> list[str]:
+    """Return what each registered adapter lacks for the contract suite."""
+    problems = []
+    for entry in entries:
+        for part in ("adapter", "fake"):
+            try:
+                create = import_module(f"{entry.module}.{part}").create
+            except (ImportError, AttributeError):
+                problems.append(f"{entry.name}: no {part}")
+                continue
+            if not callable(create):
+                problems.append(f"{entry.name}: no {part}")
+        try:
+            scenarios = [p for p in (root / "fixtures" / (entry.fixtures or entry.name)).iterdir()]
+            if not scenarios:
+                raise FixtureError
+            for scenario in scenarios:
+                load_scenario(scenario)
+        except (OSError, FixtureError):
+            problems.append(f"{entry.name}: no usable fixtures")
+        # That module runs the shared cases against the adapter and its fake.
+        module = root / "tests/contract" / f"test_{entry.name}.py"
+        if not module.is_file() or "(AdapterContract)" not in module.read_text():
+            problems.append(f"{entry.name}: no contract tests")
+    return problems
+
+
+@pytest.mark.at("AT-PLAT-60")
+def test_at_plat_60_every_registered_adapter_is_covered() -> None:
+    assert registry_problems(ADAPTERS) == []
+
+
+def test_entries_are_consistent() -> None:
+    assert len({entry.name for entry in ADAPTERS}) == len(ADAPTERS)
+    for entry in ADAPTERS:
+        assert entry.section(Settings()).enabled in (True, False)
+
+
+class Planted:
+    """An adapter that makes no call."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.stopped = False
+
+    async def start(self, ctx: Any) -> None:
+        self.ctx = ctx
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+    async def login(self) -> None: ...
+
+    async def probe(self) -> None:
+        await self.ctx.http.get("http://127.0.0.1/")
+
+    async def capabilities(self) -> list[Any]:
+        return []
+
+
+type Plant = Callable[..., AdapterEntry]
+
+
+@pytest.fixture
+def plant(monkeypatch: pytest.MonkeyPatch) -> Plant:
+    """Return a function that adds a package with an adapter and an entry for it."""
+
+    def plant(name: str, *parts: str, create: Any = None, **more: Any) -> AdapterEntry:
+        package = f"planted_{name}"
+        monkeypatch.setitem(sys.modules, package, ModuleType(package))
+        for part in parts:
+            module = ModuleType(f"{package}.{part}")
+            module.create = create or (lambda build: Planted(name))  # type: ignore[attr-defined]
+            monkeypatch.setitem(sys.modules, module.__name__, module)
+        return AdapterEntry(name, package, **({"settings": name} | more))
+
+    return plant
+
+
+@pytest.mark.at("AT-PLAT-60")
+def test_at_plat_60_an_adapter_without_a_fake_or_fixtures_fails(
+    plant: Plant, tmp_path: Path
+) -> None:
+    contract = tmp_path / "tests/contract/test_deco.py"
+    contract.parent.mkdir(parents=True)
+    contract.write_text("class TestDeco(AdapterContract): ...")
+    scenario = tmp_path / "fixtures/deco/basic"
+
+    without_fake = plant("deco", "adapter")
+    assert registry_problems([without_fake], tmp_path) == [
+        "deco: no fake",
+        "deco: no usable fixtures",
+    ]
+    entry = plant("deco", "adapter", "fake")
+    scenario.mkdir(parents=True)
+    assert registry_problems([entry], tmp_path) == ["deco: no usable fixtures"]
+    (scenario / "001-x.json").write_text("{}")
+    assert registry_problems([entry], tmp_path) == ["deco: no usable fixtures"]
+    (scenario / "001-x.json").write_text(FIXTURE)
+    assert registry_problems([entry], tmp_path) == []
+    contract.unlink()
+    assert registry_problems([entry], tmp_path) == ["deco: no contract tests"]
+
+
+# Building.
+
+
+@pytest.fixture
+async def storage(tmp_path: Path) -> AsyncIterator[SqlIntegrationStorage]:
+    path = tmp_path / "hs.db"
+    with closing(open_read_write(path)) as conn:
+        migrate(conn, tmp_path / "backups")
+    writer, pool = Writer(path), ReadPool(path, size=1)
+    writer.start()
+    yield SqlIntegrationStorage(writer, pool)
+    pool.close()
+    assert writer.drain()
+
+
+type Builder = Callable[..., Any]
+
+
+@pytest.fixture
+def build(storage: SqlIntegrationStorage) -> Builder:
+    async def build(
+        entries: Sequence[AdapterEntry], *, adapters: str = "real", **more: Any
+    ) -> AdapterRegistry:
+        settings = Settings.model_validate({"runtime": {"adapters": adapters}})
+        return await build_registry(
+            settings=lambda: settings,
+            storage=storage,
+            redactor=Redactor(),
+            secrets=MemorySecretStore(),
+            entries=entries,
+            **more,
+        )
+
+    return build
+
+
+async def test_the_mode_chooses_the_module(plant: Plant, build: Builder) -> None:
+    seen: list[Any] = []
+
+    def create(build: Any) -> Planted:
+        seen.append((build.scenario, sorted(build.built)))
+        return Planted("router" if not build.built else "arp")
+
+    entries = [
+        plant("router", "fake", create=create, required_secrets=("password",)),
+        plant("arp", "fake", create=create),
+    ]
+    built = await build(entries, adapters="fake", scenario="e2e")
+    assert seen == [("e2e", []), ("e2e", ["router"])]
+    # A fake works without the secret.
+    assert (await built.runner.health("router")).last_error_code is None
+    adapters = list(built.adapters.values())
+    await built.close()
+    assert all(adapter.stopped for adapter in adapters)
+
+    built = await build(entries)  # there is no real one
+    assert built.adapters == {}
+    assert (await built.runner.health("router")).last_error_code == "construct_error"
+
+
+def _broken(build: Any) -> Planted:
+    raise RuntimeError("no")
+
+
+@pytest.mark.parametrize("fault", ["raises", "missing", "misnamed"])
+async def test_an_adapter_that_cannot_be_built_does_not_stop_the_others(
+    plant: Plant, build: Builder, fault: str
+) -> None:
+    bad = {
+        "raises": lambda: plant("deco", "adapter", create=_broken),
+        "missing": lambda: plant("deco"),
+        "misnamed": lambda: plant("deco", "adapter", create=lambda build: Planted("arp")),
+    }[fault]()
+    built = await build([bad, plant("arp", "adapter")])
+    assert list(built.adapters) == ["arp"]
+    assert (await built.runner.health("deco")).last_error_code == "construct_error"
+    assert (await built.runner.health("arp")).last_error_code is None
+    with pytest.raises(AdapterError, match="construct_error"):
+        await built.runner.call("deco", "probe", lambda: Planted("deco").probe(), "read")
+    await built.close()
+
+
+async def test_an_optional_integration_is_built_only_when_enabled(
+    plant: Plant, build: Builder
+) -> None:
+    section = {"settings": "integrations.hiboost"}
+    built = await build([plant("hiboost", "adapter", only_when_enabled=True, **section)])
+    assert built.adapters == {}
+    with pytest.raises(KeyError):
+        await built.runner.health("hiboost")
+    built = await build([plant("hiboost", "adapter", **section)])  # for the connection test
+    assert (await built.runner.health("hiboost")).enabled is False
+
+
+async def test_a_failure_of_the_database_closes_what_was_built(
+    plant: Plant, build: Builder, storage: SqlIntegrationStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = Planted("arp")
+    save = storage.save_health
+
+    async def failing(record: HealthRecord) -> None:
+        if record.integration == "deco":
+            raise OSError
+        await save(record)
+
+    monkeypatch.setattr(storage, "save_health", failing)
+    entries = [plant("arp", "adapter", create=lambda build: first), plant("deco", "adapter")]
+    with pytest.raises(OSError):
+        await build(entries)
+    assert first.stopped
+
+
+async def test_every_client_uses_the_given_network(plant: Plant, build: Builder) -> None:
+    network = httpx.MockTransport(lambda _: httpx.Response(200))
+    asked: list[str] = []
+
+    def transport(name: str) -> httpx.AsyncBaseTransport:
+        asked.append(name)
+        return network
+
+    built = await build([plant("arp", "adapter")], transport=transport)
+    await built.runner.call("arp", "probe", built.adapters["arp"].probe, "read")
+    assert asked == ["arp"]
+    await built.close()
+
+
+# Startup step 10.
+
+
+async def test_the_service_starts_with_a_broken_adapter(
+    plant: Plant, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    good = Planted("arp")
+    entries = (
+        plant("deco", "fake", create=_broken),
+        plant("arp", "fake", create=lambda build: good),
+    )
+    monkeypatch.setattr(registry, "ADAPTERS", entries)
+    home = tmp_path / "hs"
+    home.mkdir()
+    (home / "settings.toml").write_text(
+        '[site]\nsubnet = "10.77.0.0/24"\n[router]\nhost = "10.77.0.1"\n'
+    )
+    environ = {"HOME": str(tmp_path), "HS_HOME": str(home)}
+    options = Options(environ=environ, adapters="fake", notifier=RecordingNotifier())
+    lifecycle = Lifecycle(options, Redactor())
+    assert await lifecycle.startup()
+    assert lifecycle.context.state is ServiceState.RUNNING
+    assert lifecycle.context.adapters is not None
+    await lifecycle.shutdown("SIGTERM")
+    assert lifecycle.clean and good.stopped
+    assert lifecycle.context.adapters is None
+    with closing(open_read_only(home / "data/homesentinel.db")) as conn:
+        rows = conn.execute(
+            "SELECT integration, state, last_error_code FROM integration_health"
+            " WHERE last_error_code IS NOT NULL"
+        )
+        assert [tuple(row) for row in rows] == [("deco", "disabled", "construct_error")]

@@ -1,7 +1,7 @@
 """The startup and shutdown sequences of the service (spec 3.2 and 3.6).
 
-The parts that later units build are the fields of ``Hooks``: the audit check (M0-12), the
-adapters (M0-09) and the listeners (M0-10). ``Lifecycle`` logs; it does not set up logging.
+The parts that later units build are the fields of ``Hooks``: the audit check (M0-12) and the
+listeners (M0-10). ``Lifecycle`` logs; it does not set up logging.
 """
 
 import asyncio
@@ -20,6 +20,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import NoReturn, Protocol
 
+from homesentinel.adapters.registry import build_registry
+from homesentinel.adapters.runner import AdapterRunner
 from homesentinel.config.loader import (
     ConfigError,
     LoadedSettings,
@@ -28,9 +30,11 @@ from homesentinel.config.loader import (
     hs_home,
     load_settings,
 )
+from homesentinel.config.schema import Settings
 from homesentinel.db.connection import ReadPool, open_read_write
 from homesentinel.db.migrate import MIGRATIONS_DIR, MigrationError, migrate
 from homesentinel.db.repos.alerts import raise_alert
+from homesentinel.db.repos.integrations import SqlIntegrationStorage
 from homesentinel.db.repos.secret_refs import Presence, update_presence
 from homesentinel.db.repos.settings import read_overrides
 from homesentinel.db.writer import PendingEvent, Publish, WriteOp, Writer, WriteResult
@@ -121,6 +125,7 @@ class Context:
     writer: Writer | None = None
     reads: ReadPool | None = None
     secrets: SecretStore | None = None
+    adapters: AdapterRunner | None = None
     scheduler: Scheduler | None = None
     schema_version: int = 0
     missing_secrets: frozenset[str] = frozenset()  # names of items, never values
@@ -130,8 +135,24 @@ def _no_audit_check(conn: sqlite3.Connection) -> bool:
     return True
 
 
-async def _no_adapters(context: Context) -> Sequence[Closable]:
-    return ()
+async def _build_adapters(context: Context) -> Sequence[Closable]:
+    loaded, secrets = context.loaded, context.secrets
+    assert loaded is not None and secrets is not None  # noqa: S101  (steps 1 and 9)
+    assert context.writer is not None and context.reads is not None  # noqa: S101  (step 8)
+
+    def settings() -> Settings:
+        return (context.loaded or loaded).settings
+
+    registry = await build_registry(
+        settings=settings,
+        storage=SqlIntegrationStorage(context.writer, context.reads, context.clock),
+        redactor=context.redactor,
+        secrets=secrets,
+        clock=context.clock,
+        scenario=context.scenario,
+    )
+    context.adapters = registry.runner
+    return (registry,)
 
 
 async def _no_listeners(context: Context) -> Closable | None:
@@ -154,7 +175,7 @@ class Hooks:
     """
 
     verify_audit: Callable[[sqlite3.Connection], bool] = _no_audit_check
-    build_adapters: Callable[[Context], Awaitable[Sequence[Closable]]] = _no_adapters
+    build_adapters: Callable[[Context], Awaitable[Sequence[Closable]]] = _build_adapters
     start_listeners: Callable[[Context], Awaitable[Closable | None]] = _no_listeners
     reload_tokens: Callable[[Context], Awaitable[None]] = _no_token_reload
     publish: Publish | None = None
@@ -371,6 +392,7 @@ class Lifecycle:
             context.reads = None
         await self._close(self._adapters, min(_ADAPTERS_S, left(_MARGIN_S)))
         self._adapters = ()
+        context.adapters = None
         return drained
 
     async def _close(self, parts: Sequence[Closable], timeout_s: float) -> None:
