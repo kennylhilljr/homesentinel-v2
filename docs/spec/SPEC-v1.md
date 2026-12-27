@@ -218,7 +218,7 @@ Development dependencies: `pytest`, `pytest-asyncio`, `pytest-cov`, `ruff`, `myp
 
 Explicitly not used: SQLAlchemy (raw `sqlite3` with small repository modules), APScheduler (in-house scheduler), `networkx` and `matplotlib` (topology is laid out in the browser), `requests` and `aiohttp` (httpx only), `paramiko`, `pycryptodome` (covered by `cryptography`), `keyring` (section 8.4 explains the Keychain approach), `python-dotenv` and `pydantic-settings` (own loader), the MCP Python SDK (the stdio tools-only protocol is implemented in about 300 lines in `mcp/server.py`).
 
-UI dependencies (section 13): `react`, `react-dom`, `react-router`, `@tanstack/react-query`, `uplot`, `d3-force`, `@radix-ui/react-dialog`, `lucide-react`. Dev: `typescript`, `vite`, `@vitejs/plugin-react`, `vitest`, `jsdom`, `@testing-library/react`, `@testing-library/user-event`, `@testing-library/jest-dom`, `msw`, `@playwright/test`, `eslint`, `typescript-eslint`, `openapi-typescript`, and what these need: `@testing-library/dom`, `@vitest/coverage-v8`, `@eslint/js`, `@types/node`, `@types/react`, `@types/react-dom`.
+UI dependencies (section 13): `react`, `react-dom`, `react-router`, `@tanstack/react-query`, `uplot`, `d3-force`, `@radix-ui/react-dialog`, `lucide-react`. Dev: `typescript`, `vite`, `@vitejs/plugin-react`, `vitest`, `jsdom`, `@testing-library/react`, `@testing-library/user-event`, `@testing-library/jest-dom`, `msw`, `@playwright/test`, `eslint`, `typescript-eslint`, `openapi-typescript`.
 
 ## 3. Runtime architecture
 
@@ -2252,7 +2252,6 @@ React with TypeScript (strict), built by Vite, exact versions pinned in `web/pac
 
 - `npm --prefix web run build` writes `web/dist/`. `tools/build_web.py` copies it into `src/homesentinel/web_dist/` and writes `manifest.json` (path to SHA-256).
 - `api/static.py` serves only paths listed in the manifest (no file system path resolution). `/assets/*` gets `Cache-Control: public, max-age=31536000, immutable`; any other non-API `GET` returns `index.html` with `Cache-Control: no-cache`.
-- The UI is served on the proxy listener only. A path with traversal in any encoding gets 404, a missing `/assets/` file gets 404, and an unknown `/api/` path keeps the JSON 404. A file that no longer matches its hash is not served. Without a usable manifest and `index.html`, UI paths get 404 and the API works.
 - Headers on UI responses: `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`.
 - Performance budget (NFR-4): initial JavaScript at most 250 KB gzip; routes other than Overview are lazy-loaded.
 

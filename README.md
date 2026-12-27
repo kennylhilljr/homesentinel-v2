@@ -29,12 +29,6 @@ CI runs the same scan over the whole repository: `uv run python tools/scan_secre
 
 Tests replay sanitized exchanges from [`fixtures/`](fixtures/README.md). `bash tools/ci.sh` runs every check.
 
-The UI is in `web/`. The service serves a built copy, so build it before you start the service; it needs no Node after that:
-
-```bash
-npm --prefix web ci && npm --prefix web run build && uv run python tools/build_web.py
-```
-
 ## Principles
 
 - Nothing listens on the internet. Remote access is over a private overlay network only.

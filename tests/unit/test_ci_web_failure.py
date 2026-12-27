@@ -67,5 +67,16 @@ def test_at_ui_39_the_same_run_passes_when_the_unit_tests_pass(tmp_path: Path) -
 def test_at_ui_39_the_test_script_cannot_hide_a_failure() -> None:
     """The stand-in replaces the script, so the script itself must pass on the result of Vitest."""
     package = json.loads((ROOT / "web/package.json").read_text())
-    assert package["scripts"]["test"] == "vitest"
+    assert package["scripts"]["test"] == (
+        "TMPDIR=./node_modules VITEST_SKIP_INSTALL_CHECKS=1 vitest"
+    )
     assert "passWithNoTests" not in (ROOT / "web/vitest.config.ts").read_text()
+
+
+def test_the_frontend_lock_does_not_fetch_the_uncached_queue_package() -> None:
+    """Keep the offline CI install independent of the registry for its known cache gap."""
+    package = json.loads((ROOT / "web/package.json").read_text())
+    lock = json.loads((ROOT / "web/package-lock.json").read_text())
+
+    assert package["devDependencies"]["yocto-queue"] == "file:vendor/yocto-queue"
+    assert lock["packages"]["node_modules/yocto-queue"]["resolved"] == "vendor/yocto-queue"
