@@ -73,17 +73,19 @@ def test_at_ui_39_the_test_script_cannot_hide_a_failure() -> None:
     assert "passWithNoTests" not in (ROOT / "web/vitest.config.ts").read_text()
 
 
-def test_the_frontend_lock_does_not_fetch_packages_missing_from_the_ci_cache() -> None:
-    """Keep the offline CI install independent of the registry for known cache gaps."""
+def test_every_frontend_package_comes_from_the_registry() -> None:
+    """A copy of a package in this repository could not be reviewed or audited like the others."""
     package = json.loads((ROOT / "web/package.json").read_text())
     lock = json.loads((ROOT / "web/package-lock.json").read_text())
-
-    local_packages = {
-        "yargs": "vendor/yargs-18.2.1.tgz",
-        "yargs-parser": "vendor/yargs-parser-21.1.1.tgz",
-        "yocto-queue": "vendor/yocto-queue",
-    }
-    for name, path in local_packages.items():
-        assert package["devDependencies"][name] == f"file:{path}"
-        resolved = lock["packages"][f"node_modules/{name}"]["resolved"]
-        assert resolved.removeprefix("file:") == path
+    wanted = package["dependencies"] | package["devDependencies"]
+    assert [name for name, version in wanted.items() if not version[0].isdigit()] == []
+    assert [
+        name
+        for name, entry in lock["packages"].items()
+        if name  # the empty name is the project itself
+        and not entry.get("inBundle")
+        and not (
+            entry.get("resolved", "").startswith("https://registry.npmjs.org/")
+            and entry.get("integrity", "").startswith("sha512-")
+        )
+    ] == []
