@@ -93,7 +93,8 @@ def _entry(row: sqlite3.Row) -> dict[str, Any]:
     entry = dict(row)
     try:
         entry["detail"] = json.loads(entry.pop("detail_json"))
-    except (TypeError, ValueError):  # someone altered it; `verify` names the entry
+        json.dumps(entry["detail"], ensure_ascii=False).encode()  # an answer can hold it
+    except (TypeError, ValueError, RecursionError):  # altered; `verify` names the entry
         entry["detail"] = None
     try:
         entry["at"] = to_rfc3339(entry["at"])
@@ -163,7 +164,7 @@ async def verify(request: Request, from_seq: FromSeq = 1) -> AuditCheck:
 
 
 def _owner_cli(request: Request) -> Principal:
-    # Only a token of the local listener gives this kind.
+    # The middleware has refused and audited every other principal; this fails closed.
     principal: Principal = request.state.principal
     if principal.kind is not PrincipalKind.OWNER_CLI:
         raise ApiError("forbidden", "Only the CLI of the owner may report these events")

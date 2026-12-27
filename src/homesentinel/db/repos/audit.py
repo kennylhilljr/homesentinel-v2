@@ -33,9 +33,9 @@ def append(conn: sqlite3.Connection, entry: NewEntry, redactor: Redactor) -> int
     """
     if not conn.in_transaction:
         raise RuntimeError("an audit entry is appended inside a write transaction")
-    last = conn.execute("SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1").fetchone()
+    last_seq, last_hash = head(conn)
     row: dict[str, object] = {
-        "seq": 1 if last is None else last[0] + 1,
+        "seq": last_seq + 1,
         "at": entry.at,
         "actor_kind": str(entry.actor_kind),
         "actor_id": entry.actor_id,
@@ -44,7 +44,7 @@ def append(conn: sqlite3.Connection, entry: NewEntry, redactor: Redactor) -> int
         "target": None if entry.target is None else redactor.text(entry.target),
         "outcome": str(entry.outcome),
         "detail_json": detail_json(entry.detail, redactor),
-        "prev_hash": ZERO_HASH if last is None else last[1],
+        "prev_hash": last_hash,
     }
     row["hash"] = chain_hash(row)
     conn.execute(
@@ -52,7 +52,7 @@ def append(conn: sqlite3.Connection, entry: NewEntry, redactor: Redactor) -> int
         f"INSERT INTO audit_log ({_COLUMNS}) VALUES ({', '.join('?' * len(row))})",  # noqa: S608
         tuple(row.values()),
     )
-    return int(str(row["seq"]))
+    return last_seq + 1
 
 
 def append_op(entry: NewEntry, redactor: Redactor) -> WriteOp[int]:
@@ -103,10 +103,17 @@ def _tolerant(conn: sqlite3.Connection) -> Iterator[None]:
 
 
 def head(conn: sqlite3.Connection) -> tuple[int, str]:
-    """Return the ``seq`` and hash of the latest entry, or 0 and 64 zeros."""
+    """Return the ``seq`` and hash of the latest entry, or 0 and 64 zeros.
+
+    The hash is always text: one that someone made invalid must stop neither the check that names
+    its entry nor the entries after it.
+    """
     with _tolerant(conn):
         last = conn.execute("SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1").fetchone()
-    return (0, ZERO_HASH) if last is None else (last[0], last[1])
+    if last is None:
+        return 0, ZERO_HASH
+    seq, found = last
+    return seq, found.decode(errors="replace") if isinstance(found, bytes) else found
 
 
 def verify(conn: sqlite3.Connection, from_seq: int = 1) -> Verification:

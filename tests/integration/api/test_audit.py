@@ -16,7 +16,7 @@ from homesentinel.db.repos import audit
 from homesentinel.domain.audit import ActorKind, Category, NewEntry, Outcome
 from homesentinel.runtime.jobs import audit_anchor
 from homesentinel.runtime.lifecycle import Hooks
-from tests.service import IDENTITY, NOW, ORIGIN, Service, code, service_folder
+from tests.service import IDENTITY, NOW, ORIGIN, OWNER, Service, code, service_folder
 
 AUDIT = "/api/v1/audit"
 VERIFY = "/api/v1/audit/verify"
@@ -251,3 +251,69 @@ async def test_the_anchor_job_logs_the_head(
             await audit_anchor(context.reads)()
         head = rows(service)[-1]["hash"]
         assert f"audit_anchor audit_head_seq=1 audit_head_hash={head}" in caplog.text
+
+
+async def test_the_refused_owner_ui_is_audited_once_a_minute(tmp_path: Path) -> None:
+    async with audited_service(tmp_path) as service, service.proxy(BROWSER) as client:
+        for _ in range(3):
+            answer = await client.post(CLI_EVENTS, json={"event": "pin_set"})
+            assert code(answer) == (403, "forbidden")
+        [row] = rows(service)
+        assert (row["actor_kind"], row["actor_id"]) == ("owner_ui", f"ui:{OWNER}")
+        assert (row["action"], row["outcome"]) == ("auth.failed", "denied")
+        assert json.loads(row["detail_json"])["reason"] == "cli_only"
+
+
+async def test_a_known_login_stays_the_actor_of_every_refusal(tmp_path: Path) -> None:
+    async with audited_service(tmp_path) as service:
+        async with service.proxy(GUEST) as client:
+            answers = [(await client.get(STATUS)).status_code for _ in range(11)]
+        assert answers == [403] * 10 + [429]
+        async with service.proxy(IDENTITY | {"Authorization": "Bearer hs_cli_wrong"}) as client:
+            assert code(await client.get(STATUS)) == (401, "unauthenticated")
+        found = [
+            (json.loads(row["detail_json"])["reason"], row["actor_kind"], row["actor_id"])
+            for row in rows(service)
+        ]
+        assert found == [
+            ("login_not_allowed", "owner_ui", "ui:guest@example.invalid"),
+            ("rate_limited", "owner_ui", "ui:guest@example.invalid"),
+            ("token_on_proxy", "owner_ui", f"ui:{OWNER}"),
+        ]
+
+
+@pytest.mark.at("AT-PLAT-17")
+@pytest.mark.parametrize(
+    "change",
+    [
+        "hash = x'ff'",
+        "hash = CAST(x'ff' AS TEXT)",
+        "actor_id = x'ff'",
+        "at = 'never'",
+        "detail_json = x'ff'",
+        """detail_json = '{"a":"\\ud800"}'""",
+    ],
+)
+async def test_a_malformed_head_is_named_shown_and_does_not_stop_the_log(
+    tmp_path: Path, change: str
+) -> None:
+    async with audited_service(tmp_path) as service:
+        for _ in range(2):
+            await report(service, event="pin_set")
+        with closing(sqlite3.connect(service.home / "data" / "homesentinel.db")) as conn:
+            conn.execute("DROP TRIGGER audit_log_no_update")
+            conn.execute(f"UPDATE audit_log SET {change} WHERE seq = 2")  # noqa: S608
+            conn.commit()
+        async with service.local(service.cli_token) as client:
+            for head_seq in (2, 3):
+                answer = await client.get(VERIFY)
+                assert answer.status_code == 200
+                checked = answer.json()
+                assert (checked["ok"], checked["first_bad_seq"]) == (False, 2)
+                assert (checked["checked"], checked["head_seq"]) == (1, head_seq)
+                listed = await client.get(AUDIT)
+                assert listed.status_code == 200
+                assert len(listed.json()["items"]) == head_seq
+                if head_seq == 2:
+                    later = await report(service, event="pin_set")
+                    assert (later.status_code, later.json()) == (200, {"seq": 3})

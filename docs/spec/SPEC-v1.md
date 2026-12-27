@@ -1595,7 +1595,7 @@ Applying a name goes through actions (`sync.homesentinel_name.set`, `sync.deco_n
 
 `AuditEntry` is `{seq, at, actor_kind, actor_id, category, action, target, outcome, detail, prev_hash, hash}`; `GET /audit` lists the latest first.
 
-`POST /audit/cli-events` exists because some CLI commands check the PIN or rotate a token themselves, and only the service writes to the database (ADR 0006). `event` is one of this closed list; `scope` (`cli` or `mcp`) is required for `token_rotated`, becomes the entry's `target`, and is refused for every other event. Any other field is refused (422). The server sets the actor (`owner_cli`, the id of the token sent) and the time. `agent_mcp` gets 403 `scope_denied` and `owner_ui` gets 403 `forbidden`.
+`POST /audit/cli-events` exists because some CLI commands check the PIN or rotate a token themselves, and only the service writes to the database (ADR 0006). `event` is one of this closed list; `scope` (`cli` or `mcp`) is required for `token_rotated`, becomes the entry's `target`, and is refused for every other event. Any other field is refused (422). The server sets the actor (`owner_cli`, the id of the token sent) and the time. `agent_mcp` gets 403 `scope_denied` and `owner_ui` gets 403 `forbidden`; both refusals are audited like every other one (section 8.6).
 
 | `event` | `category` | `action` | `outcome` |
 |---|---|---|---|
@@ -1843,8 +1843,8 @@ Canary tests (`tests/security/test_canaries.py`): a `MemorySecretStore` is fille
 - Each `audit_log` row stores `prev_hash` and `hash = sha256_hex(canonical_json(row without hash))`, where `canonical_json` is `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` over `seq`, `at`, `actor_kind`, `actor_id`, `category`, `action`, `target`, `outcome`, `detail_json` and `prev_hash`. The first row's `prev_hash` is 64 zeros.
 - `seq` is contiguous; the writer assigns it as `max(seq) + 1` inside the transaction. Triggers forbid `UPDATE` and `DELETE`.
 - Audited: every control action transition, every credential change (set, migrate, rotate, delete; names and fingerprints only), settings changes, integration enable, disable and reset, PIN failures and lockouts, token rotation, backups and restores, migration steps, auth denials on the proxy listener (rate limited to one entry per minute per reason).
-- A refused request is an entry with category `auth`, action `auth.failed`, outcome `denied` and the detail `{listener, reason, code, peer_pid}`. Its actor is the sender when known (`ui:`, `cli:` or `mcp:`, with the matching `actor_kind`, also for a login that is not allowed), else `system`.
-- Verification names the first bad `seq`: the altered entry, or the number of a missing one. The chain alone cannot show that the latest entries were cut off; compare the head with the anchors.
+- A refused request is an entry with category `auth`, action `auth.failed`, outcome `denied` and the detail `{listener, reason, code, peer_pid}`. Its actor is the sender when known (`ui:`, `cli:` or `mcp:`, with the matching `actor_kind`, also for a login that is not allowed or is over the failure limit), else `system`.
+- Verification names the first bad `seq`: the altered entry, or the number of a missing one. A malformed value never stops the check or later entries; `head_hash` then shows it as text, with replacement characters. The chain alone cannot show that the latest entries were cut off; compare the head with the anchors.
 - Anchoring: `audit.anchor` logs `{"audit_head_seq", "audit_head_hash"}` daily, and every backup manifest includes the head. `hs audit verify` (and `GET /audit/verify`) recomputes the chain and reports the first bad `seq`.
 
 ### 8.7 Socket test
