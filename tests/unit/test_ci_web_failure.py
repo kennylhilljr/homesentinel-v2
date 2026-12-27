@@ -79,6 +79,7 @@ def test_the_frontend_lock_does_not_fetch_packages_missing_from_the_ci_cache() -
     lock = json.loads((ROOT / "web/package-lock.json").read_text())
 
     local_packages = {
+        "yargs": "vendor/yargs-18.2.1.tgz",
         "yargs-parser": "vendor/yargs-parser-21.1.1.tgz",
         "yocto-queue": "vendor/yocto-queue",
     }

@@ -39,6 +39,7 @@
     "typescript-eslint": "8.77.0",
     "vite": "8.4.6",
     "vitest": "5.1.2",
+    "yargs": "file:vendor/yargs-18.2.1.tgz",
     "yargs-parser": "file:vendor/yargs-parser-21.1.1.tgz",
     "yocto-queue": "file:vendor/yocto-queue"
   }
