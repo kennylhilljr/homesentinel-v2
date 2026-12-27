@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from homesentinel.db.repos import audit
+from homesentinel.db.writer import WriteResult
 from homesentinel.domain.audit import ActorKind, Category, NewEntry, Outcome
 from homesentinel.runtime.jobs import audit_anchor
 from homesentinel.runtime.lifecycle import Hooks
@@ -317,3 +318,44 @@ async def test_a_malformed_head_is_named_shown_and_does_not_stop_the_log(
                 if head_seq == 2:
                     later = await report(service, event="pin_set")
                     assert (later.status_code, later.json()) == (200, {"seq": 3})
+
+
+@pytest.mark.at("AT-PLAT-59")
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE audit_log SET outcome = 'failed' WHERE seq = 1",
+        "DELETE FROM audit_log WHERE seq = 1",
+    ],
+)
+async def test_at_plat_59_the_writer_cannot_change_or_remove_an_entry(
+    tmp_path: Path, statement: str
+) -> None:
+    """The part of M0-12; M1-12 adds the retention run."""
+    async with audited_service(tmp_path) as service:
+        for _ in range(2):
+            await report(service, event="pin_set")
+        before = rows(service)
+        context = service.context
+        assert context.writer is not None
+        entry = NewEntry(
+            at=NOW,
+            actor_kind=ActorKind.SYSTEM,
+            actor_id="system",
+            category=Category.SETTINGS,
+            action="settings.test",
+            outcome=Outcome.OK,
+        )
+
+        def op(conn: sqlite3.Connection) -> WriteResult[None]:
+            audit.append(conn, entry, context.redactor)
+            conn.execute(statement)
+            return WriteResult(None)
+
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            await context.writer.write(op)
+        assert rows(service) == before  # the entry goes with the change that failed
+        assert (await report(service, event="pin_set")).json() == {"seq": 3}
+        async with service.local(service.cli_token) as client:
+            checked = (await client.get(VERIFY)).json()
+        assert (checked["ok"], checked["checked"]) == (True, 3)
