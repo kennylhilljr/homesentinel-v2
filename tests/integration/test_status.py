@@ -32,7 +32,7 @@ async def test_status_reports_what_exists_and_null_for_the_rest(tmp_path: Path) 
         size = body["database"].pop("size_bytes")
         assert size == (service.home / "data/homesentinel.db").stat().st_size
         jobs = {job.pop("job"): job for job in body.pop("jobs")}
-        assert set(jobs) == {"db.checkpoint", "security.posture_check"}
+        assert set(jobs) == {"db.checkpoint", "security.posture_check", "audit.anchor"}
         assert all(
             set(job) == {"last_status", "last_run_at", "next_run_at"} for job in jobs.values()
         )
