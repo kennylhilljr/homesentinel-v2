@@ -19,11 +19,13 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from homesentinel.api.errors import ApiError
 from homesentinel.api.v1 import PREFIX
 from homesentinel.config.schema import Settings
+from homesentinel.domain.audit import ActorKind, Category, NewEntry, Outcome
 from homesentinel.runtime.peer import Connection, ListenerKind, PeerProblem
 from homesentinel.secrets.store import SecretMissingError, SecretStore, SecretStoreError
 from homesentinel.timeutil import Clock
 
 HEALTHZ = f"{PREFIX}/healthz"
+CLI_EVENTS = f"{PREFIX}/audit/cli-events"  # for `owner_cli` only (spec 6.5)
 WINDOW_MS = 60_000
 
 _IDENTITY = b"tailscale-user-login"
@@ -108,6 +110,34 @@ class AuthFailure:
 
 
 type AuditFailure = Callable[[AuthFailure], Awaitable[None]]
+
+_ACTOR_KINDS = {
+    "ui": ActorKind.OWNER_UI,
+    "cli": ActorKind.OWNER_CLI,
+    "mcp": ActorKind.AGENT_MCP,
+}
+
+
+def failure_entry(failure: AuthFailure) -> NewEntry:
+    """Return the audit entry of a refused request.
+
+    A sender who is not known is recorded as ``system``, the service that refused it.
+    """
+    actor_id = failure.actor_id or "system"
+    return NewEntry(
+        at=failure.at,
+        actor_kind=_ACTOR_KINDS.get(actor_id.partition(":")[0], ActorKind.SYSTEM),
+        actor_id=actor_id[:200],
+        category=Category.AUTH,
+        action="auth.failed",
+        outcome=Outcome.DENIED,
+        detail={
+            "listener": str(failure.listener),
+            "reason": failure.reason,
+            "code": failure.code,
+            "peer_pid": failure.peer_pid,
+        },
+    )
 
 
 class _Refused(Exception):
@@ -216,7 +246,12 @@ class AuthMiddleware:
         login = headers.one(_IDENTITY) if connection.verified else None
         source, now = (connection.listener, connection.pid, login), self._clock.now_ms()
         if self._limit.reached(source, now, settings.auth.failure_rate_per_min):
-            raise _Refused("rate_limited", "rate_limited", "Too many failed attempts; wait")
+            raise _Refused(
+                "rate_limited",
+                "rate_limited",
+                "Too many failed attempts; wait",
+                actor_id=_ui_actor(login),
+            )
         try:
             if local:
                 principal = self._by_token(headers)
@@ -232,6 +267,12 @@ class AuthMiddleware:
             raise _Refused("preflight", "forbidden", "Cross-origin requests are not allowed")
         if not local:
             _check_browser(scope["method"], headers, settings)
+        if (
+            principal.kind is PrincipalKind.OWNER_UI
+            and scope["method"] == "POST"
+            and scope["path"] == CLI_EVENTS
+        ):
+            raise _Refused("cli_only", "forbidden", "Only the CLI of the owner may do that")
         if principal.kind is PrincipalKind.AGENT_MCP and not _agent_may(scope):
             raise _Refused("scope_denied", "scope_denied", "This token may not do that")
 
@@ -260,7 +301,13 @@ class AuthMiddleware:
         self, headers: _Headers, connection: Connection, login: bytes | None, settings: Settings
     ) -> Principal:
         def refused(reason: str) -> _Refused:
-            return _Refused(reason, "unauthenticated", "No accepted identity", counts=True)
+            return _Refused(
+                reason,
+                "unauthenticated",
+                "No accepted identity",
+                counts=True,
+                actor_id=_ui_actor(login),
+            )
 
         if not connection.verified:
             raise refused(connection.problem or PeerProblem.UNKNOWN)
@@ -275,7 +322,7 @@ class AuthMiddleware:
                 "forbidden",
                 "This login has no access",
                 counts=True,
-                actor_id=f"ui:{name}",
+                actor_id=_ui_actor(login),
             )
         return Principal(PrincipalKind.OWNER_UI, f"ui:{name}")
 
@@ -327,6 +374,11 @@ class AuthMiddleware:
             await self._audit(failure)
         except Exception as error:  # the request is refused all the same
             _log.error("auth_failure_not_audited", exc_info=error)
+
+
+def _ui_actor(login: bytes | None) -> str | None:
+    """Return the actor id of a login, which is given only for a verified connection."""
+    return None if login is None else f"ui:{login.decode('latin-1')}"
 
 
 def _check_browser(method: str, headers: _Headers, settings: Settings) -> None:

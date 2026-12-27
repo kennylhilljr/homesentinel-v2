@@ -408,7 +408,11 @@ async def test_hooks_run_in_order_and_a_broken_audit_chain_does_not_block(home: 
     lifecycle = Lifecycle(home.options(hooks=hooks), Redactor())
     assert await lifecycle.startup()
     assert lifecycle.context.scheduler is not None
-    assert lifecycle.context.scheduler.job_ids == ["db.checkpoint", "security.posture_check"]
+    assert lifecycle.context.scheduler.job_ids == [
+        "db.checkpoint",
+        "security.posture_check",
+        "audit.anchor",
+    ]
     await lifecycle.shutdown("SIGTERM")
     assert calls == [
         "audit",
@@ -448,11 +452,14 @@ async def test_the_posture_check_runs_at_startup_and_the_checkpoint_works(home: 
     assert await lifecycle.startup()
     scheduler = lifecycle.context.scheduler
     assert scheduler is not None
+    await scheduler.tick()
+    await scheduler.wait_idle()  # the catch-up runs; audit.anchor has only 10 s of this clock
     clock.advance(10_000)
     await scheduler.tick()
     await scheduler.wait_idle()
     await lifecycle.shutdown("SIGTERM")
     assert home.rows("SELECT job, status FROM job_runs ORDER BY job") == [
+        ("audit.anchor", "ok"),
         ("db.checkpoint", "ok"),
         ("security.posture_check", "ok"),
     ]
