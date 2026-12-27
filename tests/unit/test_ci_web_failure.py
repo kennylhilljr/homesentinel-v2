@@ -73,10 +73,16 @@ def test_at_ui_39_the_test_script_cannot_hide_a_failure() -> None:
     assert "passWithNoTests" not in (ROOT / "web/vitest.config.ts").read_text()
 
 
-def test_the_frontend_lock_does_not_fetch_the_uncached_queue_package() -> None:
-    """Keep the offline CI install independent of the registry for its known cache gap."""
+def test_the_frontend_lock_does_not_fetch_packages_missing_from_the_ci_cache() -> None:
+    """Keep the offline CI install independent of the registry for known cache gaps."""
     package = json.loads((ROOT / "web/package.json").read_text())
     lock = json.loads((ROOT / "web/package-lock.json").read_text())
 
-    assert package["devDependencies"]["yocto-queue"] == "file:vendor/yocto-queue"
-    assert lock["packages"]["node_modules/yocto-queue"]["resolved"] == "vendor/yocto-queue"
+    local_packages = {
+        "yargs-parser": "vendor/yargs-parser-21.1.1.tgz",
+        "yocto-queue": "vendor/yocto-queue",
+    }
+    for name, path in local_packages.items():
+        assert package["devDependencies"][name] == f"file:{path}"
+        resolved = lock["packages"][f"node_modules/{name}"]["resolved"]
+        assert resolved.removeprefix("file:") == path
