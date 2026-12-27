@@ -13,6 +13,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from homesentinel.config.schema import ServerSettings
+from homesentinel.db.connection import ReadPool
+from homesentinel.db.repos import audit
 from homesentinel.db.repos.alerts import raise_alert
 from homesentinel.db.writer import Writer
 from homesentinel.runtime.scheduler import Daily, Interval, Job, JobOutcome, Scheduler
@@ -20,6 +22,7 @@ from homesentinel.timeutil import Clock
 
 CHECKPOINT_INTERVAL_S = 600
 POSTURE_AT = "04:20"
+ANCHOR_AT = "00:05"
 FUNNEL_COMMAND = ("funnel", "status", "--json")
 # launchd gives a service a short PATH, which holds none of these.
 TAILSCALE_PATHS = (
@@ -149,10 +152,31 @@ def posture_check(
     return handler
 
 
+def audit_anchor(reads: ReadPool) -> Callable[[], Awaitable[JobOutcome]]:
+    """Return the handler of ``audit.anchor``: the head of the chain goes to the log (spec 8.6)."""
+
+    def read() -> tuple[int, str]:
+        with reads.connection() as conn:
+            return audit.head(conn)
+
+    async def handler() -> JobOutcome:
+        seq, head_hash = await asyncio.to_thread(read)
+        _log.info(
+            "audit_anchor audit_head_seq=%d audit_head_hash=%s",
+            seq,
+            head_hash,
+            extra={"job": "audit.anchor"},
+        )
+        return JobOutcome()
+
+    return handler
+
+
 def register_jobs(
     scheduler: Scheduler,
     *,
     writer: Writer,
+    reads: ReadPool,
     server: ServerSettings,
     clock: Clock,
     tailscale: TailscaleRunner,
@@ -177,4 +201,7 @@ def register_jobs(
             timeout_s=30,
             run_at_start=True,
         )
+    )
+    scheduler.register(
+        Job(id="audit.anchor", schedule=Daily(ANCHOR_AT), handler=audit_anchor(reads), timeout_s=10)
     )

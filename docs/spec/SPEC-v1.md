@@ -1583,6 +1583,7 @@ Applying a name goes through actions (`sync.homesentinel_name.set`, `sync.deco_n
 | POST | `/actions/{action_id}/cancel` | none | `Action`; requester (own) or owner, only while `requested` or `prepared` | R |
 | GET | `/audit` | `category`, `actor_kind`, `since`, `until`, `limit`, `cursor` | `Page<AuditEntry>` | R |
 | GET | `/audit/verify` | `from_seq` | `{ok, checked, head_seq, head_hash, first_bad_seq}` | R |
+| POST | `/audit/cli-events` | `{event, scope?}` | `{seq}`; see below | `owner_cli` only, local listener |
 | GET | `/retention` | none | `{policies: [{table, raw_days, rollups}], last_run, dry_run_pending, would_delete}` | R |
 | GET | `/export/devices` | `format` (`json`, `csv`) | file | O |
 | GET | `/export/ip-history` | `format` | file | O |
@@ -1591,6 +1592,19 @@ Applying a name goes through actions (`sync.homesentinel_name.set`, `sync.deco_n
 | GET | `/export/events` | `since`, `until`, `format` | file | O |
 | GET | `/backups` | none | `{items: [{file, created_at, size_bytes, sha256, schema_version, verified}]}` | O |
 | POST | `/backups` | none | 202 `{job_run_id}` | O |
+
+`AuditEntry` is `{seq, at, actor_kind, actor_id, category, action, target, outcome, detail, prev_hash, hash}`; `GET /audit` lists the latest first.
+
+`POST /audit/cli-events` exists because some CLI commands check the PIN or rotate a token themselves, and only the service writes to the database (ADR 0006). `event` is one of this closed list; `scope` (`cli` or `mcp`) is required for `token_rotated`, becomes the entry's `target`, and is refused for every other event. Any other field is refused (422). The server sets the actor (`owner_cli`, the id of the token sent) and the time. `agent_mcp` gets 403 `scope_denied` and `owner_ui` gets 403 `forbidden`.
+
+| `event` | `category` | `action` | `outcome` |
+|---|---|---|---|
+| `pin_failed` | `auth` | `pin.failed` | `denied` |
+| `pin_set`, `pin_changed` | `credential` | `pin.set`, `pin.changed` | `ok` |
+| `token_rotated` | `credential` | `token.rotated` | `ok` |
+| `service_installed`, `service_upgraded`, `service_rolled_back`, `service_uninstalled` | `control` | `service.install`, `service.upgrade`, `service.rollback`, `service.uninstall` | `ok` |
+
+While the service is stopped, the CLI writes the same entries itself: it takes the instance lock and appends through the repository function the service uses (`db/repos/audit.py`, `append_while_stopped`). It never creates the database for this.
 
 Restore has no API; it is CLI only, and `hs restore` stops and starts the service itself (section 10).
 
@@ -1629,7 +1643,7 @@ Protocol:
 4. **Idempotency.** An `idempotency_key` on prepare or request returns the existing row for the same key. A repeated confirm with the same confirmation id returns 409 `confirmation_used` with the action's current state in `details`.
 5. **Expiry.** `alerts.maintain` moves `prepared` rows past `confirmation_expires_at` and `requested` rows past `request_expires_at` to `expired` and emits `control.expired`.
 
-PIN (ADR 0007): stored only as an scrypt hash in Keychain item `platform/security_pin` (N=2^15, r=8, p=1, 16-byte salt; format `scrypt$<n>$<r>$<p>$<salt b64>$<hash b64>`); at least 6 digits. `auth.pin_max_attempts` (5) wrong PINs within `auth.pin_lockout_s` (900 s) lock every PIN confirmation (disruptive and security) for that window, raise alert `pin_lockout`, and audit `denied`. `domain/pin.py` owns the hash, the constant-time check and the lockout. The failure count is read from the audit log's PIN failure entries (category `auth`, outcome `denied`), so the service and the CLI commands that check the PIN themselves (`hs token rotate`, `hs restore`, `hs service upgrade` and `rollback`, and the `hs migrate` steps) share one lockout. If no PIN is set, disruptive and security actions return 412 `pin_not_set`; the owner sets one with `hs secrets set-pin` in a terminal (a new local value, not a vendor credential). Changing an existing PIN is security class. The one credential write without step-up is the first credential entry of platform FR-28.9: an interactive `hs migrate credentials` on the Mac while no PIN exists yet (migration spec 5.1).
+PIN (ADR 0007): stored only as an scrypt hash in Keychain item `platform/security_pin` (N=2^15, r=8, p=1, 16-byte salt; format `scrypt$<n>$<r>$<p>$<salt b64>$<hash b64>`); at least 6 digits. `auth.pin_max_attempts` (5) wrong PINs within `auth.pin_lockout_s` (900 s) lock every PIN confirmation (disruptive and security) for that window, raise alert `pin_lockout`, and audit `denied`. `domain/pin.py` owns the hash, the constant-time check and the lockout. The failure count is read from the audit log's PIN failure entries (category `auth`, action `pin.failed`, outcome `denied`), so the service and the CLI commands that check the PIN themselves (`hs token rotate`, `hs restore`, `hs service upgrade` and `rollback`, and the `hs migrate` steps) share one lockout. If no PIN is set, disruptive and security actions return 412 `pin_not_set`; the owner sets one with `hs secrets set-pin` in a terminal (a new local value, not a vendor credential). Changing an existing PIN is security class. The one credential write without step-up is the first credential entry of platform FR-28.9: an interactive `hs migrate credentials` on the Mac while no PIN exists yet (migration spec 5.1).
 
 State machine of `control_actions.status`:
 
@@ -1829,6 +1843,8 @@ Canary tests (`tests/security/test_canaries.py`): a `MemorySecretStore` is fille
 - Each `audit_log` row stores `prev_hash` and `hash = sha256_hex(canonical_json(row without hash))`, where `canonical_json` is `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` over `seq`, `at`, `actor_kind`, `actor_id`, `category`, `action`, `target`, `outcome`, `detail_json` and `prev_hash`. The first row's `prev_hash` is 64 zeros.
 - `seq` is contiguous; the writer assigns it as `max(seq) + 1` inside the transaction. Triggers forbid `UPDATE` and `DELETE`.
 - Audited: every control action transition, every credential change (set, migrate, rotate, delete; names and fingerprints only), settings changes, integration enable, disable and reset, PIN failures and lockouts, token rotation, backups and restores, migration steps, auth denials on the proxy listener (rate limited to one entry per minute per reason).
+- A refused request is an entry with category `auth`, action `auth.failed`, outcome `denied` and the detail `{listener, reason, code, peer_pid}`. Its actor is the sender when known (`ui:`, `cli:` or `mcp:`, with the matching `actor_kind`, also for a login that is not allowed), else `system`.
+- Verification names the first bad `seq`: the altered entry, or the number of a missing one. The chain alone cannot show that the latest entries were cut off; compare the head with the anchors.
 - Anchoring: `audit.anchor` logs `{"audit_head_seq", "audit_head_hash"}` daily, and every backup manifest includes the head. `hs audit verify` (and `GET /audit/verify`) recomputes the chain and reports the first bad `seq`.
 
 ### 8.7 Socket test

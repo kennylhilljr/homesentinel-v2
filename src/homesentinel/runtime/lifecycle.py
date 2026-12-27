@@ -1,7 +1,7 @@
 """The startup and shutdown sequences of the service (spec 3.2 and 3.6).
 
-The parts that later units build are the fields of ``Hooks``: the audit check and the audit of
-refused requests (M0-12). ``Lifecycle`` logs; it does not set up logging.
+The parts that a test can replace are the fields of ``Hooks``. ``Lifecycle`` logs; it does not set
+up logging.
 """
 
 import asyncio
@@ -23,7 +23,7 @@ from typing import NoReturn, Protocol
 
 from homesentinel.adapters.registry import build_registry
 from homesentinel.adapters.runner import AdapterRunner
-from homesentinel.api.auth import AuditFailure, AuthFailure, Tokens
+from homesentinel.api.auth import AuditFailure, AuthFailure, Tokens, failure_entry
 from homesentinel.config.loader import (
     ConfigError,
     LoadedSettings,
@@ -36,6 +36,7 @@ from homesentinel.config.schema import Settings
 from homesentinel.db.connection import ReadPool, open_read_write
 from homesentinel.db.migrate import MIGRATIONS_DIR, MigrationError, migrate
 from homesentinel.db.repos.alerts import raise_alert
+from homesentinel.db.repos.audit import append_op, verify_recent
 from homesentinel.db.repos.integrations import SqlIntegrationStorage
 from homesentinel.db.repos.secret_refs import Presence, update_presence
 from homesentinel.db.repos.settings import read_overrides
@@ -148,8 +149,16 @@ class Context:
     audit_auth: AuditFailure = _audit_nothing
 
 
-def _no_audit_check(conn: sqlite3.Connection) -> bool:
-    return True
+def _verify_audit(conn: sqlite3.Connection) -> bool:
+    found = verify_recent(conn)
+    if not found.ok:
+        _log.error("audit_chain_broken first_bad_seq=%d", found.first_bad_seq)
+    return found.ok
+
+
+async def _audit_auth(context: Context, failure: AuthFailure) -> None:
+    assert context.writer is not None  # noqa: S101  (the listeners start after it)
+    await context.writer.write(append_op(failure_entry(failure), context.redactor))
 
 
 async def _build_adapters(context: Context) -> Sequence[Closable]:
@@ -206,14 +215,14 @@ class Hooks:
     ``build_adapters`` builds them and restores their state, without network calls (step 10).
     ``start_listeners`` raises ``OSError`` when a port is in use (step 11); closing what it
     returns also closes the event streams. ``reload_tokens`` runs on SIGHUP.
-    ``audit_auth`` records a refused request in the audit log (M0-12).
+    ``audit_auth`` records a refused request in the audit log.
     """
 
-    verify_audit: Callable[[sqlite3.Connection], bool] = _no_audit_check
+    verify_audit: Callable[[sqlite3.Connection], bool] = _verify_audit
     build_adapters: Callable[[Context], Awaitable[Sequence[Closable]]] = _build_adapters
     start_listeners: Callable[[Context], Awaitable[Closable | None]] = _start_listeners
     reload_tokens: Callable[[Context], Awaitable[None]] = _reload_tokens
-    audit_auth: Callable[[Context, AuthFailure], Awaitable[None]] | None = None
+    audit_auth: Callable[[Context, AuthFailure], Awaitable[None]] = _audit_auth
     publish: Publish | None = None
 
 
@@ -270,8 +279,7 @@ class Lifecycle:
             redactor=redactor,
             scenario=options.scenario,
         )
-        if options.hooks.audit_auth is not None:
-            self.context.audit_auth = partial(options.hooks.audit_auth, self.context)
+        self.context.audit_auth = partial(options.hooks.audit_auth, self.context)
         self._lock = lockfile.InstanceLock(lockfile.lock_path(self.context.home))
         self._started_ms: int | None = None
         self._adapters: Sequence[Closable] = ()
@@ -701,6 +709,7 @@ class Lifecycle:
         register_jobs(
             scheduler,
             writer=context.writer,
+            reads=context.reads,
             server=settings.server,
             clock=context.clock,
             tailscale=self._options.tailscale or (no_tailscale if fake else run_tailscale),

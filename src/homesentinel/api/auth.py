@@ -19,6 +19,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from homesentinel.api.errors import ApiError
 from homesentinel.api.v1 import PREFIX
 from homesentinel.config.schema import Settings
+from homesentinel.domain.audit import ActorKind, Category, NewEntry, Outcome
 from homesentinel.runtime.peer import Connection, ListenerKind, PeerProblem
 from homesentinel.secrets.store import SecretMissingError, SecretStore, SecretStoreError
 from homesentinel.timeutil import Clock
@@ -108,6 +109,34 @@ class AuthFailure:
 
 
 type AuditFailure = Callable[[AuthFailure], Awaitable[None]]
+
+_ACTOR_KINDS = {
+    "ui": ActorKind.OWNER_UI,
+    "cli": ActorKind.OWNER_CLI,
+    "mcp": ActorKind.AGENT_MCP,
+}
+
+
+def failure_entry(failure: AuthFailure) -> NewEntry:
+    """Return the audit entry of a refused request.
+
+    A sender who is not known is recorded as ``system``, the service that refused it.
+    """
+    actor_id = failure.actor_id or "system"
+    return NewEntry(
+        at=failure.at,
+        actor_kind=_ACTOR_KINDS.get(actor_id.partition(":")[0], ActorKind.SYSTEM),
+        actor_id=actor_id[:200],
+        category=Category.AUTH,
+        action="auth.failed",
+        outcome=Outcome.DENIED,
+        detail={
+            "listener": str(failure.listener),
+            "reason": failure.reason,
+            "code": failure.code,
+            "peer_pid": failure.peer_pid,
+        },
+    )
 
 
 class _Refused(Exception):
